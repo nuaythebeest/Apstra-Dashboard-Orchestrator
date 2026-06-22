@@ -1,0 +1,21 @@
+# ─────────────────────────────────────────────────────────────
+# Apstra Lab Monitor — POD inventory
+# Copy this file to  pods.yaml  and fill in your real values:
+#     cp pods.yaml.example pods.yaml
+#     nano pods.yaml
+#
+# Add up to 8 PODs. Each POD needs ONE auth mode (A or B).
+# ─────────────────────────────────────────────────────────────
+pods:
+  # ── POD using username + password (recommended — auto re-login) ──
+  - id: pod1                      # unique short id (used in URLs, no spaces)
+    name: "DC-Site1"              # friendly name shown on the dashboard card
+    host: "https://YOUR-APSTRA-HOST/"   # full URL or bare IP of the Apstra server
+    username: "admin"
+    password: "CHANGE-ME"
+
+  # ── POD using a pre-supplied API token (no password stored) ──
+  # - id: pod2
+  #   name: "DC-OnPrem"
+  #   host: "https://172.16.1.5/"
+  #   token: "PASTE-API-TOKEN-HERE"   # note: token mode does NOT auto-refresh

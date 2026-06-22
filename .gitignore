@@ -1,0 +1,16 @@
+# Real credentials — NEVER share/commit
+pods.yaml
+
+# Python virtual environment + caches
+.venv/
+__pycache__/
+*.pyc
+
+# OS junk
+.DS_Store
+
+# Editor/agent dirs
+.claude/
+
+# Internal development handoff with lab-specific operational notes
+HANDOFF.md
