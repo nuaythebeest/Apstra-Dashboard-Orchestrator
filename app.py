@@ -13,559 +13,67 @@ import time
 import threading
 import re
 import copy
-import json
-import logging
-import shlex
-import posixpath
-import secrets
 from datetime import datetime, timezone
-from pathlib import Path
-from logging.handlers import RotatingFileHandler
 from urllib.parse import quote
-import yaml
-import requests
-import urllib3
-import paramiko
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from flask import Flask, render_template, jsonify, request, g
+
+from flask import Flask, render_template, jsonify, request
+
+from apstra_client import ApstraSessionPool, as_items, load_pods, safe_get
+from audit import setup_audit_logger
+from config import (
+    APP_TOKEN,
+    APSTRA_VERIFY,
+    AUDIT_LOG_FILE,
+    BACKUP_DIR,
+    FLASK_PORT,
+    MAX_WORKERS,
+    PODS_CONFIG,
+    SCHEDULE_FILE,
+)
+from security import register_security_hooks
+from services import backup as backup_service
 
 
 app = Flask(__name__)
+audit_logger = setup_audit_logger(AUDIT_LOG_FILE)
+register_security_hooks(app, APP_TOKEN, audit_logger)
 
-FLASK_PORT  = int(os.environ.get("PORT", 8080))
-PODS_CONFIG = os.environ.get("PODS_CONFIG", "pods.yaml")
-MAX_WORKERS = 8
-BACKUP_DIR = Path(os.environ.get("APSTRA_BACKUP_DIR", "apstra_backups")).resolve()
-SCHEDULE_FILE = Path(os.environ.get("APSTRA_BACKUP_SCHEDULE_FILE", "apstra_backup_schedules.json")).resolve()
-AUDIT_LOG_FILE = Path(os.environ.get("AUDIT_LOG_FILE", "audit.log")).resolve()
-APP_TOKEN = os.environ.get("APP_TOKEN", "")
-
-
-def env_truthy(name, default=False):
-    value = os.environ.get(name)
-    if value is None:
-        return default
-    return str(value).strip().lower() in {"1", "true", "yes", "on"}
-
-
-APSTRA_VERIFY = env_truthy("APSTRA_VERIFY", default=False)
-if not APSTRA_VERIFY:
-    urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
-
-
-def setup_audit_logger():
-    logger = logging.getLogger("apstra_lab_audit")
-    logger.setLevel(logging.INFO)
-    logger.propagate = False
-    if not logger.handlers:
-        AUDIT_LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
-        handler = RotatingFileHandler(AUDIT_LOG_FILE, maxBytes=5 * 1024 * 1024, backupCount=3)
-        handler.setFormatter(logging.Formatter("%(message)s"))
-        logger.addHandler(handler)
-    return logger
-
-
-audit_logger = setup_audit_logger()
-
-
-REDACT_KEYS = ("password", "token", "secret", "auth", "key")
-
-
-def redact_value(key, value):
-    if any(marker in str(key).lower() for marker in REDACT_KEYS):
-        return "********"
-    if isinstance(value, dict):
-        return {k: redact_value(k, v) for k, v in value.items()}
-    if isinstance(value, list):
-        return {"type": "list", "count": len(value)}
-    if isinstance(value, str):
-        return value if len(value) <= 120 else f"{value[:120]}...({len(value)} chars)"
-    return value
-
-
-def summarize_request_payload():
-    if request.is_json:
-        data = request.get_json(silent=True)
-        if isinstance(data, dict):
-            return {
-                "type": "json",
-                "keys": sorted(data.keys()),
-                "values": {k: redact_value(k, v) for k, v in data.items()},
-            }
-        if isinstance(data, list):
-            return {"type": "json-list", "count": len(data)}
-    if request.form:
-        return {"type": "form", "keys": sorted(request.form.keys())}
-    if request.content_length:
-        return {"type": "body", "content_length": request.content_length}
-    return {"type": "empty"}
-
-
-def is_mutating_request():
-    return request.method in {"POST", "PUT", "PATCH", "DELETE"}
-
-
-@app.before_request
-def require_token_for_write_routes():
-    g.audit_start = time.time()
-    if not is_mutating_request():
-        return None
-    if not APP_TOKEN:
-        return jsonify({"error": "APP_TOKEN is required for write operations"}), 503
-    supplied = request.headers.get("X-App-Token", "")
-    if not secrets.compare_digest(supplied, APP_TOKEN):
-        return jsonify({"error": "Valid X-App-Token is required"}), 401
-    return None
-
-
-@app.after_request
-def audit_write_routes(response):
-    if is_mutating_request():
-        started = getattr(g, "audit_start", time.time())
-        event = {
-            "ts": utc_now_iso(),
-            "method": request.method,
-            "path": request.path,
-            "endpoint": request.endpoint,
-            "remote_addr": request.headers.get("X-Forwarded-For", request.remote_addr),
-            "status": response.status_code,
-            "duration_ms": int((time.time() - started) * 1000),
-            "payload": summarize_request_payload(),
-        }
-        audit_logger.info(json.dumps(event, sort_keys=True))
-    return response
-
-
-# ─── Load POD configuration ───────────────────────────────────────────────────
-def load_pods():
-    with open(PODS_CONFIG) as f:
-        cfg = yaml.safe_load(f)
-    return cfg.get("pods", [])
-
-PODS = load_pods()
-
-
-# ─── Apstra Session (per POD) ─────────────────────────────────────────────────
-class ApstraSession:
-    """
-    Supports two auth modes:
-      1. Token mode  — set `token` in pods.yaml  (recommended, no password stored)
-      2. Login mode  — set `username` + `password` in pods.yaml (auto re-login on expiry)
-    """
-    def __init__(self, pod: dict):
-        self.pod_id    = pod["id"]
-        self.pod_name  = pod["name"]
-        self.host      = pod["host"]
-        self.username  = pod.get("username", "")
-        self.password  = pod.get("password", "")
-        self._token    = pod.get("token", "")        # pre-supplied token
-        self._token_mode = bool(self._token)          # True → skip login
-
-        host = self.host.rstrip("/")
-        self.base_url = f"{host}/api" if host.startswith("http") else f"https://{host}/api"
-
-        self._lock    = threading.Lock()
-        self._session = requests.Session()
-        self._session.verify = APSTRA_VERIFY
-        self.connected = False
-        self.error     = None
-
-        if self._token_mode:
-            self._apply_token(self._token)
-        else:
-            self._login()
-
-    def _apply_token(self, token: str):
-        self._session.headers.update({
-            "AuthToken": token,
-            "Content-Type": "application/json"
-        })
-        self.connected = True
-        self.error     = None
-
-    def _login(self):
-        """Username/password login — obtains a fresh JWT."""
-        try:
-            r = self._session.post(
-                f"{self.base_url}/user/login",
-                json={"username": self.username, "password": self.password},
-                timeout=10
-            )
-            if r.status_code != 201:
-                raise ConnectionError(f"HTTP {r.status_code}: {r.text[:200]}")
-            self._apply_token(r.json()["token"])
-        except Exception as e:
-            self.connected = False
-            self.error     = str(e)
-
-    def get(self, path):
-        with self._lock:
-            if not self.connected and not self._token_mode:
-                self._login()
-            r = self._session.get(f"{self.base_url}{path}", timeout=15)
-            if r.status_code == 401:
-                if self._token_mode:
-                    # Token expired — surface a clear message
-                    self.connected = False
-                    self.error = "Token expired or invalid — update token in pods.yaml"
-                    raise ConnectionError(self.error)
-                else:
-                    # Password mode — re-login and retry once
-                    self._login()
-                    r = self._session.get(f"{self.base_url}{path}", timeout=15)
-            r.raise_for_status()
-            return r.json()
-
-    def _write(self, method, path, json_body):
-        with self._lock:
-            if not self.connected and not self._token_mode:
-                self._login()
-            r = self._session.request(method, f"{self.base_url}{path}", json=json_body, timeout=30)
-            if r.status_code == 401:
-                if self._token_mode:
-                    self.connected = False
-                    self.error = "Token expired or invalid — update token in pods.yaml"
-                    raise ConnectionError(self.error)
-                else:
-                    self._login()
-                    r = self._session.request(method, f"{self.base_url}{path}", json=json_body, timeout=30)
-            if not r.ok:
-                raise requests.HTTPError(f"HTTP {r.status_code}: {r.text[:500]}", response=r)
-            return r.json() if r.content else {}
-
-    def post(self, path, json):
-        return self._write("POST", path, json)
-
-    def put(self, path, json):
-        return self._write("PUT", path, json)
-
-    def patch(self, path, json):
-        return self._write("PATCH", path, json)
-
-
-# ─── Session pool ─────────────────────────────────────────────────────────────
-_sessions: dict = {}
-_sessions_lock  = threading.Lock()
-
-def get_session(pod_id: str) -> ApstraSession:
-    with _sessions_lock:
-        if pod_id not in _sessions:
-            pod = next((p for p in PODS if p["id"] == pod_id), None)
-            if not pod:
-                raise ValueError(f"Unknown pod_id: {pod_id}")
-            _sessions[pod_id] = ApstraSession(pod)
-        return _sessions[pod_id]
-
-def init_sessions():
-    def _init(pod):
-        get_session(pod["id"])
-    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as ex:
-        list(ex.map(_init, PODS))
-
-
-# ─── Helper: safe get with fallback ──────────────────────────────────────────
-def safe_get(session, path, fallback=None):
-    try:
-        return session.get(path)
-    except Exception:
-        return fallback if fallback is not None else {}
-
-
-def as_items(data):
-    if isinstance(data, dict):
-        if isinstance(data.get("items"), list):
-            return data.get("items") or []
-        if isinstance(data.get("items"), dict):
-            return list((data.get("items") or {}).values())
-        if isinstance(data.get("data"), list):
-            return data.get("data") or []
-    if isinstance(data, list):
-        return data
-    return []
+# ─── Load POD configuration / Apstra session pool ─────────────────────────────
+PODS = load_pods(PODS_CONFIG)
+session_pool = ApstraSessionPool(PODS, MAX_WORKERS, verify=APSTRA_VERIFY)
+get_session = session_pool.get_session
+init_sessions = session_pool.init_sessions
+_sessions = session_pool.sessions
 
 
 # ─── Apstra DB Backup / Restore over SSH ─────────────────────────────────────
-_backup_jobs = {}
-_backup_jobs_lock = threading.Lock()
-_schedule_lock = threading.Lock()
-
-
-def utc_now_iso():
-    return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
-
-
-def safe_slug(value):
-    value = re.sub(r"^https?://", "", str(value or ""), flags=re.I).strip().strip("/")
-    value = re.sub(r"[^A-Za-z0-9_.-]+", "_", value)
-    return value.strip("_") or "apstra"
-
-
-def backup_meta_path(backup_path):
-    return Path(str(backup_path) + ".json")
-
-
-def load_json_file(path, default):
-    try:
-        with open(path) as f:
-            return json.load(f)
-    except Exception:
-        return copy.deepcopy(default)
-
-
-def write_json_file(path, data):
-    tmp = Path(str(path) + ".tmp")
-    with open(tmp, "w") as f:
-        json.dump(data, f, indent=2, sort_keys=True)
-    tmp.replace(path)
-
-
 def read_backup_schedules():
-    with _schedule_lock:
-        data = load_json_file(SCHEDULE_FILE, {"schedules": []})
-        schedules = data.get("schedules") or []
-        sanitized = []
-        changed = False
-        for sched in schedules:
-            safe = dict(sched)
-            if "password" in safe:
-                safe.pop("password", None)
-                changed = True
-            sanitized.append(safe)
-        if changed:
-            write_json_file(SCHEDULE_FILE, {"schedules": sanitized})
-        return sanitized
+    return backup_service.read_backup_schedules(SCHEDULE_FILE)
 
 
 def write_backup_schedules(schedules):
-    with _schedule_lock:
-        sanitized = []
-        for sched in schedules:
-            safe = dict(sched)
-            safe.pop("password", None)
-            sanitized.append(safe)
-        write_json_file(SCHEDULE_FILE, {"schedules": sanitized})
-
-
-def ssh_client(host, username, password, port=22):
-    client = paramiko.SSHClient()
-    client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
-    client.connect(
-        hostname=host,
-        port=int(port or 22),
-        username=username,
-        password=password,
-        timeout=15,
-        banner_timeout=30,
-        auth_timeout=30,
-        look_for_keys=False,
-        allow_agent=False,
-    )
-    return client
-
-
-def ssh_run(client, command, password=None, timeout=900, sudo=False):
-    if sudo:
-        command = "sudo -S -p '' " + command
-    stdin, stdout, stderr = client.exec_command(command, timeout=timeout, get_pty=sudo)
-    if sudo and password:
-        stdin.write(password + "\n")
-        stdin.flush()
-    out = stdout.read().decode("utf-8", "replace")
-    err = stderr.read().decode("utf-8", "replace")
-    code = stdout.channel.recv_exit_status()
-    if code != 0:
-        detail = (out + "\n" + err).strip()
-        raise RuntimeError(f"SSH command failed ({code}): {command}\n{detail[-2000:]}")
-    return out, err
-
-
-def newest_snapshot_dir(client, password):
-    cmd = "find /var/lib/aos/snapshot -maxdepth 1 -mindepth 1 -type d -printf '%T@ %p\\n' | sort -nr | head -1 | cut -d' ' -f2-"
-    out, _ = ssh_run(client, f"bash -lc {shlex.quote(cmd)}", password=password, sudo=True)
-    path = out.strip().splitlines()[-1].strip() if out.strip() else ""
-    if not path or not path.startswith("/var/lib/aos/snapshot/"):
-        raise RuntimeError(f"Could not discover Apstra snapshot directory; got: {out!r}")
-    return path
+    return backup_service.write_backup_schedules(SCHEDULE_FILE, schedules)
 
 
 def list_local_backups():
-    BACKUP_DIR.mkdir(parents=True, exist_ok=True)
-    rows = []
-    for path in sorted(BACKUP_DIR.glob("*.tar.gz"), key=lambda p: p.stat().st_mtime, reverse=True):
-        meta = load_json_file(backup_meta_path(path), {})
-        rows.append({
-            "file": path.name,
-            "path": str(path),
-            "size": path.stat().st_size,
-            "created_at": meta.get("created_at") or datetime.fromtimestamp(path.stat().st_mtime).isoformat(timespec="seconds"),
-            "host": meta.get("host") or "",
-            "snapshot": meta.get("snapshot") or "",
-            "source": meta.get("source") or "manual",
-        })
-    return rows
+    return backup_service.list_local_backups(BACKUP_DIR)
 
 
 def run_apstra_db_backup(host, username, password, port=22, source="manual"):
-    """Run aos_backup remotely and download a timestamped snapshot tarball locally."""
-    if not host or not username or not password:
-        raise ValueError("host, username, and password are required")
-    BACKUP_DIR.mkdir(parents=True, exist_ok=True)
-    started = utc_now_iso()
-    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-    remote_tar = f"/tmp/alm_apstra_backup_{ts}_{os.getpid()}.tar.gz"
-    client = ssh_client(host, username, password, port)
-    try:
-        backup_out, backup_err = ssh_run(client, "aos_backup", password=password, sudo=True, timeout=1800)
-        snapshot_path = newest_snapshot_dir(client, password)
-        snapshot_name = posixpath.basename(snapshot_path.rstrip("/"))
-        verify_cmd = f"test -f {shlex.quote(snapshot_path)}/aos.data.tar.gz && test -x {shlex.quote(snapshot_path)}/aos_restore"
-        ssh_run(client, f"bash -lc {shlex.quote(verify_cmd)}", password=password, sudo=True)
-        tar_cmd = f"tar -C {shlex.quote(snapshot_path)} -czf {shlex.quote(remote_tar)} . && chmod 0644 {shlex.quote(remote_tar)}"
-        ssh_run(client, f"bash -lc {shlex.quote(tar_cmd)}", password=password, sudo=True, timeout=900)
-        local_name = f"apstra_db_{safe_slug(host)}_{ts}_{safe_slug(snapshot_name)}.tar.gz"
-        local_path = BACKUP_DIR / local_name
-        sftp = client.open_sftp()
-        try:
-            sftp.get(remote_tar, str(local_path))
-        finally:
-            sftp.close()
-        if not local_path.exists() or local_path.stat().st_size <= 0:
-            raise RuntimeError(f"Backup download failed or empty: {local_path}")
-        meta = {
-            "created_at": utc_now_iso(),
-            "started_at": started,
-            "host": host,
-            "port": int(port or 22),
-            "username": username,
-            "snapshot": snapshot_name,
-            "snapshot_path": snapshot_path,
-            "file": local_path.name,
-            "size": local_path.stat().st_size,
-            "source": source,
-            "backup_output_tail": (backup_out + "\n" + backup_err).strip()[-3000:],
-        }
-        write_json_file(backup_meta_path(local_path), meta)
-        return meta
-    finally:
-        try:
-            ssh_run(client, f"rm -f {shlex.quote(remote_tar)}", password=password, sudo=True, timeout=30)
-        except Exception:
-            pass
-        client.close()
+    return backup_service.run_apstra_db_backup(BACKUP_DIR, host, username, password, port, source)
 
 
 def run_apstra_db_restore(host, username, password, backup_file, port=22):
-    """Upload a local backup tarball and run its aos_restore script remotely."""
-    if not host or not username or not password:
-        raise ValueError("host, username, and password are required")
-    backup_path = (BACKUP_DIR / backup_file).resolve()
-    if BACKUP_DIR not in backup_path.parents or not backup_path.exists() or backup_path.suffixes[-2:] != [".tar", ".gz"]:
-        raise ValueError("backup_file must be one of the local .tar.gz backups")
-    restore_id = f"alm_restore_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{os.getpid()}"
-    remote_tar = f"/tmp/{restore_id}.tar.gz"
-    remote_dir = f"/tmp/{restore_id}"
-    client = ssh_client(host, username, password, port)
-    restore_output = ""
-    try:
-        sftp = client.open_sftp()
-        try:
-            sftp.put(str(backup_path), remote_tar)
-        finally:
-            sftp.close()
-        prep = (
-            f"rm -rf {shlex.quote(remote_dir)} && mkdir -p {shlex.quote(remote_dir)} && "
-            f"tar -xzf {shlex.quote(remote_tar)} -C {shlex.quote(remote_dir)} && "
-            f"test -f {shlex.quote(remote_dir)}/aos.data.tar.gz && "
-            f"test -f {shlex.quote(remote_dir)}/aos_restore && chmod +x {shlex.quote(remote_dir)}/aos_restore"
-        )
-        ssh_run(client, f"bash -lc {shlex.quote(prep)}", password=password, sudo=True, timeout=900)
-        out, err = ssh_run(client, f"bash {shlex.quote(remote_dir)}/aos_restore", password=password, sudo=True, timeout=2400)
-        restore_output = (out + "\n" + err).strip()
-        try:
-            status_out, _ = ssh_run(client, "service aos status --no-pager || service aos status", password=password, sudo=True, timeout=120)
-        except Exception as e:
-            status_out = f"status check failed after restore: {e}"
-        return {
-            "restored_at": utc_now_iso(),
-            "host": host,
-            "backup_file": backup_path.name,
-            "restore_output_tail": restore_output[-5000:],
-            "service_status_tail": status_out[-3000:],
-        }
-    finally:
-        try:
-            ssh_run(client, f"rm -rf {shlex.quote(remote_dir)} {shlex.quote(remote_tar)}", password=password, sudo=True, timeout=30)
-        except Exception:
-            pass
-        client.close()
+    return backup_service.run_apstra_db_restore(BACKUP_DIR, host, username, password, backup_file, port)
 
 
 def new_backup_job(kind, fn, *args, **kwargs):
-    job_id = f"job-{int(time.time())}-{os.getpid()}-{len(_backup_jobs)+1}"
-    job = {"id": job_id, "kind": kind, "status": "running", "started_at": utc_now_iso(), "result": None, "error": None}
-    with _backup_jobs_lock:
-        _backup_jobs[job_id] = job
-
-    def worker():
-        try:
-            job["result"] = fn(*args, **kwargs)
-            job["status"] = "completed"
-        except Exception as e:
-            job["error"] = str(e)
-            job["status"] = "failed"
-        finally:
-            job["finished_at"] = utc_now_iso()
-
-    threading.Thread(target=worker, daemon=True).start()
-    return job
+    return backup_service.new_backup_job(kind, fn, *args, **kwargs)
 
 
 def backup_scheduler_loop():
-    while True:
-        try:
-            now = time.time()
-            schedules = read_backup_schedules()
-            changed = False
-            for sched in schedules:
-                if not sched.get("enabled"):
-                    continue
-                interval = max(int(sched.get("interval_minutes") or 60), 1)
-                next_run = float(sched.get("next_run_epoch") or 0)
-                if next_run and now < next_run:
-                    continue
-                if sched.get("running"):
-                    continue
-                sched["running"] = True
-                changed = True
-
-                def run_one(schedule_id=sched["id"]):
-                    current = read_backup_schedules()
-                    item = next((s for s in current if s.get("id") == schedule_id), None)
-                    if not item:
-                        return
-                    try:
-                        result = run_apstra_db_backup(
-                            item.get("host"), item.get("username"), os.environ.get("BACKUP_SSH_PASSWORD", ""),
-                            item.get("port") or 22, source=f"schedule:{schedule_id}"
-                        )
-                        item["last_status"] = "completed"
-                        item["last_result"] = {"file": result.get("file"), "snapshot": result.get("snapshot"), "created_at": result.get("created_at")}
-                    except Exception as e:
-                        item["last_status"] = "failed"
-                        item["last_error"] = str(e)
-                    item["last_run_at"] = utc_now_iso()
-                    item["running"] = False
-                    item["next_run_epoch"] = time.time() + max(int(item.get("interval_minutes") or 60), 1) * 60
-                    item["next_run_at"] = datetime.fromtimestamp(item["next_run_epoch"], timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
-                    current = [item if s.get("id") == schedule_id else s for s in current]
-                    write_backup_schedules(current)
-
-                threading.Thread(target=run_one, daemon=True).start()
-            if changed:
-                write_backup_schedules(schedules)
-        except Exception:
-            pass
-        time.sleep(15)
+    return backup_service.backup_scheduler_loop(BACKUP_DIR, SCHEDULE_FILE)
 
 
 def as_int(value, default=None):
@@ -1458,8 +966,7 @@ def api_pods():
 @app.route("/api/db-backups")
 def api_db_backups():
     try:
-        with _backup_jobs_lock:
-            jobs = sorted(_backup_jobs.values(), key=lambda j: j.get("started_at", ""), reverse=True)[:20]
+        jobs = backup_service.recent_backup_jobs()
         schedules = []
         for sched in read_backup_schedules():
             safe = dict(sched)

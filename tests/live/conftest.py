@@ -21,7 +21,8 @@ def pytest_collection_modifyitems(config, items):
         reason="Set APSTRA_LIVE_TEST=1 to run stage-only tests against the pilot Apstra unit"
     )
     for item in items:
-        item.add_marker(skip)
+        if item.get_closest_marker("live"):
+            item.add_marker(skip)
 
 
 @dataclass
