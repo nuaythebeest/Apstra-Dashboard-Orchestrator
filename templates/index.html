@@ -4,8 +4,8 @@
   <meta charset="UTF-8"/>
   <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
   <title>Apstra Lab Monitor</title>
-  <link href="https://cdnjs.cloudflare.com/ajax/libs/bootstrap/5.3.3/css/bootstrap.min.css" rel="stylesheet"/>
-  <link href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.0/css/all.min.css" rel="stylesheet"/>
+  <link href="https://cdnjs.cloudflare.com/ajax/libs/bootstrap/5.3.3/css/bootstrap.min.css" rel="stylesheet" integrity="sha384-QWTKZyjpPEjISv5WaRU9OFeRpok6YctnYmDr5pNlyT2bRjXh0JMhjY6hW+ALEwIH" crossorigin="anonymous"/>
+  <link href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.0/css/all.min.css" rel="stylesheet" integrity="sha384-/o6I2CkkWC//PSjvWC/eYN7l3xM3tJm8ZzVkCOfp//W05QcE3mlGskpoHB6XqI+B" crossorigin="anonymous"/>
   <style>
     :root {
       --bg:     #f8fafc; --panel:  #ffffff; --card:   #ffffff;
@@ -171,6 +171,7 @@
     .bv  { background:rgba(96,165,250,.18);  color:var(--blue2);  padding:1px 7px; border-radius:9px; font-size:.7rem; font-weight:600; display:inline-block; }
     .be  { background:rgba(167,139,250,.18); color:var(--purple); padding:1px 7px; border-radius:9px; font-size:.7rem; font-weight:600; display:inline-block; }
     .bg  { background:rgba(34,197,94,.18);   color:var(--green);  padding:1px 7px; border-radius:9px; font-size:.7rem; font-weight:600; display:inline-block; }
+    .bd  { background:rgba(239,68,68,.15);   color:var(--red);    padding:1px 7px; border-radius:9px; font-size:.7rem; font-weight:600; display:inline-block; }
     .by  { background:rgba(245,158,11,.18);  color:var(--yellow); padding:1px 7px; border-radius:9px; font-size:.7rem; font-weight:600; display:inline-block; }
     .br  { background:rgba(239,68,68,.18);   color:var(--red);    padding:1px 7px; border-radius:9px; font-size:.7rem; font-weight:600; display:inline-block; }
     .bm  { background:rgba(100,116,139,.15); color:var(--muted);  padding:1px 7px; border-radius:9px; font-size:.7rem; font-weight:600; display:inline-block; }
@@ -230,6 +231,7 @@
 <div class="topbar">
   <div class="brand"><i class="fas fa-network-wired"></i>Apstra Lab Monitor</div>
   <div style="flex:1"></div>
+  <button class="btn-xs" style="font-weight:700;color:var(--blue2);border-color:var(--blue2);background:#fff" onclick="openDbBackupModal()"><i class="fas fa-database me-1"></i>DB Backup / Restore</button>
   <span style="font-size:.78rem;color:rgba(255,255,255,.75)"><i class="fas fa-layer-group me-1"></i>{{ pods|length }} PODs</span>
 </div>
 
@@ -240,6 +242,7 @@
   <div class="progress-slim"><div class="bar" id="pBar" style="width:100%"></div></div>
   <span id="gCnt">—</span>
   <button class="btn-xs" onclick="refreshAll()"><i class="fas fa-sync-alt me-1"></i>Refresh</button>
+  <button class="btn-xs" style="font-weight:700;color:var(--blue2);border-color:var(--blue2);background:#fff" onclick="openDbBackupModal()"><i class="fas fa-database me-1"></i>DB Backup / Restore</button>
   <span style="margin-left:auto" id="gTime"></span>
 </div>
 
@@ -380,6 +383,23 @@
 
           <!-- ── Configlets ── -->
           <div class="mpane" id="pane-cfg">
+            <div style="font-size:.72rem;color:var(--muted);padding:.4rem 1rem;background:var(--surface);border-bottom:1px solid var(--border)">
+              <i class="fas fa-info-circle me-1"></i>
+              Tick predefined Configlets, set the Apstra condition, then apply them into this blueprint. Variable-backed presets auto-create and import their companion Property Set.
+            </div>
+            <div class="actionbar" style="align-items:center;gap:.5rem;flex-wrap:wrap">
+              <span style="font-size:.72rem;color:var(--muted)">Condition</span>
+              <input id="cfgPresetCondition" value='role in ["leaf"]'
+                     style="min-width:280px;flex:1;max-width:520px;border:1px solid var(--border);border-radius:4px;padding:3px 8px;font-size:.72rem;color:var(--text);background:#fff">
+              <button class="btn-xs" onclick="applyConfigletPresets()"><i class="fas fa-check me-1"></i>Apply Selected</button>
+              <button class="btn-xs" style="color:var(--red)" onclick="removeConfigletPresets()"><i class="fas fa-trash me-1"></i>Remove Selected</button>
+              <span id="cfgPresetSummary" style="font-size:.72rem;color:var(--muted)"></span>
+            </div>
+            <table class="dtable">
+              <thead><tr><th style="width:42px"><input type="checkbox" onchange="toggleAllCfgPresets(this.checked)"></th><th>Predefined Configlet</th><th>Status</th><th>Property Set</th><th>Sections</th></tr></thead>
+              <tbody id="tbody-cfg-presets"><tr><td colspan="5" class="loading-msg"><span class="spin"></span>Loading…</td></tr></tbody>
+            </table>
+            <div id="cfgPresetResults" style="padding:.45rem 1rem;border-bottom:1px solid var(--border);display:none"></div>
             <table class="dtable">
               <thead><tr><th>Configlet Name</th><th>Applied To (Condition)</th><th>Platform</th><th>Sections</th><th>Generators</th></tr></thead>
               <tbody id="tbody-cfg"><tr><td colspan="5" class="loading-msg"><span class="spin"></span>Loading…</td></tr></tbody>
@@ -639,9 +659,101 @@
   </div>
 </div>
 
+<!-- ── Apstra DB Backup / Restore Modal ───────────────────────────────────── -->
+<div class="modal fade" id="dbBackupModal" tabindex="-1">
+  <div class="modal-dialog modal-xl modal-dialog-scrollable" style="max-width:980px">
+    <div class="modal-content">
+      <div class="modal-header">
+        <div>
+          <div class="modal-title"><i class="fas fa-database me-1"></i>Apstra Database Backup / Restore</div>
+          <div class="modal-subtitle">Runs aos_backup over SSH, stores timestamped backups locally, and can import a selected backup back into Apstra.</div>
+        </div>
+        <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+      </div>
+      <div class="modal-body" style="padding:0;max-height:72vh;overflow:auto;display:block">
+        <div style="font-size:.72rem;color:var(--muted);padding:.55rem 1rem;background:var(--surface);border-bottom:1px solid var(--border)">
+          <i class="fas fa-info-circle me-1"></i>
+          Backup is safe to run while Apstra is up. Restore replaces the Apstra database from the selected snapshot and may restart services.
+        </div>
+        <div style="padding:1rem">
+          <div class="form-grid">
+            <div>
+              <label class="form-label">SSH Host</label>
+              <input id="dbHost" class="form-control form-control-sm" value="192.168.1.21">
+            </div>
+            <div>
+              <label class="form-label">SSH Port</label>
+              <input id="dbPort" class="form-control form-control-sm" value="22">
+            </div>
+            <div>
+              <label class="form-label">SSH Username</label>
+              <input id="dbUser" class="form-control form-control-sm" value="admin">
+            </div>
+            <div>
+              <label class="form-label">SSH Password</label>
+              <input id="dbPass" class="form-control form-control-sm" type="password">
+            </div>
+          </div>
+
+          <div class="actionbar" style="padding:.6rem 0;background:transparent;border:0">
+            <button class="btn-xs" onclick="startDbBackup()"><i class="fas fa-download me-1"></i>Backup Now</button>
+            <button class="btn-xs" onclick="refreshDbBackups()"><i class="fas fa-sync-alt me-1"></i>Refresh</button>
+            <span id="dbBackupDir" style="font-size:.72rem;color:var(--muted)"></span>
+          </div>
+
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:1rem">
+            <div>
+              <div style="font-weight:700;margin-bottom:.35rem">Local Backups</div>
+              <table class="dtable">
+                <thead><tr><th>File</th><th>Snapshot</th><th>Size</th><th></th></tr></thead>
+                <tbody id="tbody-db-backups"><tr><td colspan="4" class="loading-msg"><span class="spin"></span>Loading…</td></tr></tbody>
+              </table>
+            </div>
+            <div>
+              <div style="font-weight:700;margin-bottom:.35rem">Import / Restore</div>
+              <div style="border:1px solid var(--border);border-radius:6px;padding:.8rem;background:#fff">
+                <label class="form-label">Selected Backup</label>
+                <select id="dbRestoreFile" class="form-select form-select-sm"></select>
+                <label class="form-label mt-2">Confirm Text</label>
+                <input id="dbRestoreConfirm" class="form-control form-control-sm" placeholder="Type RESTORE">
+                <button class="btn-xs mt-2" style="color:var(--red)" onclick="startDbRestore()"><i class="fas fa-upload me-1"></i>Import / Restore Selected Backup</button>
+              </div>
+
+              <div style="font-weight:700;margin:.9rem 0 .35rem">Schedule Backup</div>
+              <div style="border:1px solid var(--border);border-radius:6px;padding:.8rem;background:#fff">
+                <div style="display:grid;grid-template-columns:1fr 1fr;gap:.6rem">
+                  <div>
+                    <label class="form-label">Interval Minutes</label>
+                    <input id="dbSchedInterval" class="form-control form-control-sm" value="1440">
+                  </div>
+                  <div style="display:flex;align-items:end">
+                    <label style="font-size:.75rem;color:var(--muted)"><input type="checkbox" id="dbSchedEnabled" checked> Enabled</label>
+                  </div>
+                </div>
+                <button class="btn-xs mt-2" onclick="saveDbSchedule()"><i class="fas fa-clock me-1"></i>Save Schedule</button>
+              </div>
+            </div>
+          </div>
+
+          <div style="margin-top:1rem">
+            <div style="font-weight:700;margin-bottom:.35rem">Jobs / Schedules</div>
+            <table class="dtable">
+              <thead><tr><th>Type</th><th>Status</th><th>Started / Next</th><th>Result</th></tr></thead>
+              <tbody id="tbody-db-jobs"><tr><td colspan="4" class="loading-msg">No jobs</td></tr></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn-xs" data-bs-dismiss="modal">Close</button>
+      </div>
+    </div>
+  </div>
+</div>
+
 <div class="toast-container position-fixed bottom-0 end-0 p-3" id="toastBox"></div>
 
-<script src="https://cdnjs.cloudflare.com/ajax/libs/bootstrap/5.3.3/js/bootstrap.bundle.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/bootstrap/5.3.3/js/bootstrap.bundle.min.js" integrity="sha384-YvpcrYf0tY3lHB60NNkmXc5s9fDVZLESaAA55NDzOxhy9GkcIdslK1eN7N6jIeHz" crossorigin="anonymous"></script>
 <script>
 // ── State ──────────────────────────────────────────────────────────────────────
 const REFRESH = 30;
@@ -657,16 +769,55 @@ let currentCTData = [];
 let currentIpPools = [];
 let currentVNBindTargets = [];
 let rzFormModal, vnFormModal;
+let dbBackupModal;
 let editingRZ = null;
 let editingVN = null;
+const actionObjects = new Map();
+let actionObjectSeq = 0;
+
+function storeActionObject(prefix, value) {
+  const key = `${prefix}-${++actionObjectSeq}`;
+  actionObjects.set(key, value);
+  return key;
+}
 
 document.addEventListener('DOMContentLoaded', () => {
   modal = new bootstrap.Modal(document.getElementById('detailModal'));
   rzFormModal = new bootstrap.Modal(document.getElementById('rzFormModal'));
   vnFormModal = new bootstrap.Modal(document.getElementById('vnFormModal'));
+  dbBackupModal = new bootstrap.Modal(document.getElementById('dbBackupModal'));
   document.getElementById('detailModal').addEventListener('hidden.bs.modal', resetModal);
+  document.body.addEventListener('click', handleDataActionClick);
   refreshAll();
 });
+
+function handleDataActionClick(ev) {
+  const target = ev.target.closest('[data-action]');
+  if (!target) return;
+  const action = target.dataset.action;
+  const obj = target.dataset.key ? actionObjects.get(target.dataset.key) : null;
+  if (action) ev.stopPropagation();
+  if (action === 'open-blueprint' && obj) return openModal(obj.podId, obj.bpId, obj.podName, obj.bpLabel, obj.bpData);
+  if (action === 'show-rz' && obj) return showRZDetail(obj);
+  if (action === 'open-rz-edit' && obj) return openRZEdit(obj);
+  if (action === 'delete-rz' && obj) return deleteRZ(obj);
+  if (action === 'show-vn' && obj) return showVNDetail(obj);
+  if (action === 'open-vn-edit' && obj) return openVNEdit(obj);
+  if (action === 'delete-vn' && obj) return deleteVN(obj);
+  if (action === 'show-anom' && obj) return showAnomDetail(obj);
+  if (action === 'show-cfg' && obj) return showCfgDetail(obj);
+  if (action === 'show-sw' && obj) return showSWDetail(obj);
+  if (action === 'set-sw-interface' && obj) return setSWInterfaceState(obj.nodeId, obj.interfaceId, obj.interfaceName, obj.currentState, obj.operationState);
+  if (action === 'assign-rz-pool') return assignRZLeafLoopbackPool(target.dataset.id || '');
+  if (action === 'open-ct-assign') return openCTAssignById(target.dataset.id || '');
+  if (action === 'submit-ct-assign') return submitCTAssign(target.dataset.id || '');
+  if (action === 'select-db-restore') {
+    const select = document.getElementById('dbRestoreFile');
+    if (select) select.value = target.dataset.file || '';
+    return;
+  }
+  if (action === 'delete-db-schedule') return deleteDbSchedule(target.dataset.id || '');
+}
 
 // ── Refresh ────────────────────────────────────────────────────────────────────
 function refreshAll() {
@@ -743,7 +894,8 @@ function renderPodCard(pod) {
       const al = bp.anomaly_count>0
         ? `<span class="bpanom ${ac}">${bp.anomaly_count}${bp.critical_anomalies>0?' ⚠':''}</span>`
         : `<span class="bpanom none">Clean</span>`;
-      return `<div class="bprow" onclick='openModal(${JSON.stringify(pod.id)},${JSON.stringify(bp.id)},${JSON.stringify(pod.name)},${JSON.stringify(bp.label)},${JSON.stringify(bp)})'>
+      const key = storeActionObject('bp', {podId: pod.id, bpId: bp.id, podName: pod.name, bpLabel: bp.label, bpData: bp});
+      return `<div class="bprow" data-action="open-blueprint" data-key="${esc(key)}">
         <span class="bpdot ${bp.status}"></span>
         <span class="bplabel" title="${esc(bp.label)}">${esc(bp.label)}</span>
         ${al}
@@ -835,7 +987,7 @@ async function loadTab(tab) {
     if      (tab==='rz')   { currentRZData = d.routing_zones||[]; renderRZ(currentRZData); }
     else if (tab==='vn')   { currentVNData = d.virtual_networks||[]; renderVN(currentVNData); }
     else if (tab==='anom') renderAnom(d);
-    else if (tab==='cfg')  renderCfg(d.configlets||[]);
+    else if (tab==='cfg')  { renderCfgPresets(d.presets||[]); renderCfg(d.configlets||[]); }
     else if (tab==='sw')   { currentSWData = d.switches||[]; renderSW(currentSWData); }
     else if (tab==='ct')   { currentCTData = d.connectivity_templates||[]; renderCT(currentCTData); }
   } catch(e) {
@@ -879,7 +1031,7 @@ function renderRZ(zones) {
   updateRZDeleteBtn();
   if (!zones.length) { tb.innerHTML = emptyRow(6,'No routing zones'); return; }
   tb.innerHTML = zones.map(z => `
-    <tr class="clickable" onclick='showRZDetail(${JSON.stringify(z)})'>
+    <tr class="clickable" data-action="show-rz" data-key="${esc(storeActionObject('rz', z))}">
       <td style="text-align:center" onclick="event.stopPropagation()">
         <input type="checkbox" class="rz-check" value="${esc(z.id)}" data-label="${esc(z.label)}"
           ${z.sz_type === 'l3_fabric' || z.vn_count > 0 ? 'disabled' : ''}
@@ -938,16 +1090,16 @@ function showRZDetail(z) {
       <div class="dk">Leaf Loopback IP Pool</div>
       <div style="display:flex;gap:.5rem;margin-top:.35rem;align-items:center">
         <select class="form-select" id="rzDetailPool" style="font-size:.78rem"></select>
-        <button class="btn-xs" onclick="assignRZLeafLoopbackPool('${esc(z.id)}')"><i class="fas fa-save me-1"></i>Assign</button>
+        <button class="btn-xs" data-action="assign-rz-pool" data-id="${esc(z.id)}"><i class="fas fa-save me-1"></i>Assign</button>
       </div>
     </div>
     <div class="detail-field" style="margin-top:.75rem"><div class="dk">Zone ID</div><div class="dv" style="font-size:.72rem;color:var(--muted)">${esc(z.id)}</div></div>
     <div style="margin-top:.9rem;display:flex;justify-content:flex-end;gap:.5rem">
-      <button class="btn-xs" onclick='openRZEdit(${JSON.stringify(z)})'>
+      <button class="btn-xs" data-action="open-rz-edit" data-key="${esc(storeActionObject('rz-edit', z))}">
         <i class="fas fa-pen me-1"></i>Edit Routing Zone
       </button>
       ${z.sz_type === 'l3_fabric' ? '' : `
-      <button class="btn-xs" style="color:var(--red);border-color:rgba(220,38,38,.35)" onclick='deleteRZ(${JSON.stringify(z)})'>
+      <button class="btn-xs" style="color:var(--red);border-color:rgba(220,38,38,.35)" data-action="delete-rz" data-key="${esc(storeActionObject('rz-delete', z))}">
         <i class="fas fa-trash me-1"></i>Delete Routing Zone
       </button>`}
     </div>`;
@@ -962,7 +1114,7 @@ function renderCT(cts) {
   updateCTDeleteBtn();
   if (!cts.length) { tb.innerHTML = emptyRow(6,'No connectivity templates — create one via the VN form (Tagged/Untagged)'); return; }
   tb.innerHTML = cts.map(ct => `
-    <tr class="clickable" onclick="openCTAssignById('${esc(ct.id)}')">
+    <tr class="clickable" data-action="open-ct-assign" data-id="${esc(ct.id)}">
       <td style="text-align:center" onclick="event.stopPropagation()"><input type="checkbox" class="ct-check" value="${esc(ct.id)}" data-label="${esc(ct.label)}" onclick="updateCTDeleteBtn()"></td>
       <td><strong>${esc(ct.label)}</strong>${ct.description?`<div style="font-size:.7rem;color:var(--muted)">${esc(ct.description)}</div>`:''}</td>
       <td><span class="be">${esc(ct.policy_type_name||'—')}</span></td>
@@ -1034,7 +1186,7 @@ async function openCTAssign(ct) {
       <div style="font-size:.7rem;color:var(--muted);margin-bottom:.6rem">Check ports to assign <strong>${esc(ct.label)}</strong>; uncheck to unassign. Stages a change — commit to deploy.</div>
       ${tree}
       <div style="margin-top:.8rem;display:flex;justify-content:flex-end">
-        <button class="btn-xs" onclick="submitCTAssign('${esc(ct.id)}')"><i class="fas fa-save me-1"></i>Assign</button>
+        <button class="btn-xs" data-action="submit-ct-assign" data-id="${esc(ct.id)}"><i class="fas fa-save me-1"></i>Assign</button>
       </div>`;
   } catch(e) {
     document.getElementById('drawerBody').innerHTML = `<div class="empty-msg" style="color:var(--red)"><i class="fas fa-exclamation-circle"></i>${esc(e.message)}</div>`;
@@ -1135,7 +1287,7 @@ function renderVN(vnets) {
     const sub = vn.ipv4_enabled && vn.ipv4_subnet
       ? `<code style="font-size:.73rem">${esc(vn.ipv4_subnet)}</code> <span style="color:var(--muted)">gw</span> <code style="font-size:.73rem">${esc(vn.ipv4_gateway)}</code>`
       : '<span style="color:var(--muted)">—</span>';
-    return `<tr class="clickable" onclick='showVNDetail(${JSON.stringify(vn)})'>
+    return `<tr class="clickable" data-action="show-vn" data-key="${esc(storeActionObject('vn', vn))}">
       <td style="text-align:center" onclick="event.stopPropagation()"><input type="checkbox" class="vn-check" value="${esc(vn.id)}" data-label="${esc(vn.label)}" onclick="updateVNDeleteBtn()"></td>
       <td><strong>${esc(vn.label)}</strong></td>
       <td>${esc(vn.security_zone)}</td>
@@ -1218,10 +1370,10 @@ function showVNDetail(vn) {
     <div class="detail-field"><div class="dk">Bound to Switches</div><div class="dv" style="margin-top:4px;display:flex;gap:4px;flex-wrap:wrap">${boundHtml}</div></div>
     <div class="detail-field" style="margin-top:.75rem"><div class="dk">VN ID</div><div class="dv" style="font-size:.72rem;color:var(--muted)">${esc(vn.id)}</div></div>
     <div style="margin-top:.9rem;display:flex;justify-content:flex-end;gap:.5rem">
-      <button class="btn-xs" onclick='openVNEdit(${JSON.stringify(vn)})'>
+      <button class="btn-xs" data-action="open-vn-edit" data-key="${esc(storeActionObject('vn-edit', vn))}">
         <i class="fas fa-pen me-1"></i>Edit Virtual Network
       </button>
-      <button class="btn-xs" style="color:var(--red);border-color:rgba(220,38,38,.35)" onclick='deleteVN(${JSON.stringify(vn)})'>
+      <button class="btn-xs" style="color:var(--red);border-color:rgba(220,38,38,.35)" data-action="delete-vn" data-key="${esc(storeActionObject('vn-delete', vn))}">
         <i class="fas fa-trash me-1"></i>Delete Virtual Network
       </button>
     </div>`;
@@ -1298,7 +1450,7 @@ function renderAnomTable(anomalies) {
           ${a.actual ? `<span style="color:var(--red)">actual: </span><code style="font-size:.68rem;color:var(--red)">${esc(a.actual)}</code>` : ''}
         </div>` : '';
 
-    return `<tr class="clickable" onclick='showAnomDetail(${JSON.stringify(a)})'>
+    return `<tr class="clickable" data-action="show-anom" data-key="${esc(storeActionObject('anom', a))}">
       <td><span class="${sevClass}" style="text-transform:capitalize">${esc(a.severity||'—')}</span></td>
       <td><span style="background:${typeColor}20;color:${typeColor};padding:1px 7px;border-radius:9px;font-size:.7rem;font-weight:600">${esc(a.type||'—')}</span>
           ${a.sub_type ? `<br><span style="font-size:.68rem;color:var(--muted)">${esc(a.sub_type)}</span>` : ''}
@@ -1361,6 +1513,114 @@ function showAnomDetail(a) {
 }
 
 // ── Render: Configlets ────────────────────────────────────────────────────────
+function renderCfgPresets(presets) {
+  const tb = document.getElementById('tbody-cfg-presets');
+  const summary = document.getElementById('cfgPresetSummary');
+  if (!tb) return;
+  if (!presets.length) {
+    tb.innerHTML = emptyRow(5, 'No predefined configlets available');
+    if (summary) summary.textContent = '';
+    return;
+  }
+  const appliedCount = presets.filter(p => p.applied).length;
+  if (summary) summary.textContent = `${appliedCount}/${presets.length} applied`;
+
+  tb.innerHTML = presets.map(p => {
+    const status = p.applied
+      ? `<span class="bg"><i class="fas fa-check me-1"></i>applied</span>${p.condition ? `<br><code style="font-size:.68rem;color:var(--muted)">${esc(p.condition)}</code>` : ''}`
+      : '<span style="color:var(--muted)">not applied</span>';
+    const ps = p.requires_property_set
+      ? (p.property_set_imported
+          ? `<span class="bg"><i class="fas fa-check me-1"></i>imported</span><br><span style="font-size:.68rem;color:var(--muted)">${esc(p.property_set_label||'')}</span>`
+          : `<span class="bm">required</span><br><span style="font-size:.68rem;color:var(--muted)">${esc(p.property_set_label||'auto-created')}</span>`)
+      : '<span style="color:var(--muted)">—</span>';
+    const sections = p.sections?.length
+      ? p.sections.map(s => `<span class="tag-chip">${esc(s)}</span>`).join(' ')
+      : '<span style="color:var(--muted)">—</span>';
+    return `<tr>
+      <td><input class="cfg-preset-check" type="checkbox" value="${esc(p.id)}"></td>
+      <td><strong>${esc(p.label)}</strong><br><span style="font-size:.7rem;color:var(--muted)">${esc(p.description||'')}</span></td>
+      <td>${status}</td>
+      <td>${ps}</td>
+      <td>${sections}</td>
+    </tr>`;
+  }).join('');
+}
+
+function selectedCfgPresetIds() {
+  return [...document.querySelectorAll('.cfg-preset-check:checked')].map(cb => cb.value);
+}
+
+function toggleAllCfgPresets(checked) {
+  document.querySelectorAll('.cfg-preset-check').forEach(cb => cb.checked = checked);
+}
+
+function cfgPresetResultHtml(results) {
+  return `<div style="display:grid;gap:.35rem">
+    ${(results || []).map(r => {
+      const p = r.preview || {};
+      const ok = p.ok;
+      const color = ok ? 'var(--green)' : 'var(--red)';
+      const previewText = ok
+        ? `preview ok · ${Object.keys(p.application_scope || {}).length} device(s) · ${p.config_chars || 0} chars`
+        : `preview issue ${p.missing_variables?.length ? '· missing ' + p.missing_variables.join(', ') : ''}${p.error ? ' · ' + p.error : ''}`;
+      const ps = r.property_set ? ` · property set ${esc(r.property_set.action || 'ready')}` : '';
+      return `<div style="font-size:.72rem;color:var(--muted)">
+        <i class="fas ${ok ? 'fa-check-circle' : 'fa-exclamation-circle'} me-1" style="color:${color}"></i>
+        <strong style="color:var(--text)">${esc(r.label)}</strong> ${esc(r.action || '')}${ps} · <span style="color:${color}">${esc(previewText)}</span>
+      </div>`;
+    }).join('')}
+  </div>`;
+}
+
+async function applyConfigletPresets() {
+  const ids = selectedCfgPresetIds();
+  if (!ids.length) return toast('Select at least one predefined configlet', 'error');
+  const condition = document.getElementById('cfgPresetCondition')?.value.trim() || 'role in ["leaf"]';
+  const out = document.getElementById('cfgPresetResults');
+  try {
+    if (out) {
+      out.style.display = 'block';
+      out.innerHTML = `<span class="loading-msg"><span class="spin"></span>Applying configlets…</span>`;
+    }
+    const d = await apiJson(`/api/pods/${currentPodId}/blueprints/${currentBpId}/configlets/presets/apply`, {
+      method: 'POST',
+      body: JSON.stringify({preset_ids: ids, condition})
+    });
+    if (out) out.innerHTML = cfgPresetResultHtml(d.results);
+    toast(`Applied ${d.total || ids.length} configlet preset(s)`);
+    markUncommitted();
+    reloadTab('cfg');
+  } catch(e) {
+    if (out) out.innerHTML = `<span style="color:var(--red);font-size:.72rem"><i class="fas fa-exclamation-circle me-1"></i>${esc(e.message)}</span>`;
+    toast(e.message, 'error');
+  }
+}
+
+async function removeConfigletPresets() {
+  const ids = selectedCfgPresetIds();
+  if (!ids.length) return toast('Select at least one predefined configlet', 'error');
+  if (!confirm(`Remove ${ids.length} predefined configlet(s) from this blueprint?`)) return;
+  const out = document.getElementById('cfgPresetResults');
+  try {
+    const d = await apiJson(`/api/pods/${currentPodId}/blueprints/${currentBpId}/configlets/presets/remove`, {
+      method: 'POST',
+      body: JSON.stringify({preset_ids: ids})
+    });
+    if (out) {
+      out.style.display = 'block';
+      out.innerHTML = `<div style="font-size:.72rem;color:var(--muted)">${(d.results || []).map(r =>
+        `<div><i class="fas fa-trash me-1" style="color:var(--red)"></i><strong style="color:var(--text)">${esc(r.label)}</strong> ${r.removed ? 'removed' : 'was not applied'}${r.property_set_removed ? ' · property set unimported' : ''}</div>`
+      ).join('')}</div>`;
+    }
+    toast(`Removed ${d.total || ids.length} configlet preset(s)`);
+    markUncommitted();
+    reloadTab('cfg');
+  } catch(e) {
+    toast(e.message, 'error');
+  }
+}
+
 function renderCfg(configlets) {
   const tb = document.getElementById('tbody-cfg');
   if (!configlets.length) { tb.innerHTML = emptyRow(5,'No configlets assigned to this blueprint'); return; }
@@ -1383,7 +1643,7 @@ function renderCfg(configlets) {
       ? `<code style="font-size:.72rem;color:var(--muted)">${esc(cfg.condition)}</code>`
       : '<span style="color:var(--green);font-size:.75rem"><i class="fas fa-globe me-1"></i>All devices</span>';
 
-    return `<tr class="clickable" onclick='showCfgDetail(${JSON.stringify(cfg)})'>
+    return `<tr class="clickable" data-action="show-cfg" data-key="${esc(storeActionObject('cfg', cfg))}">
       <td><strong>${esc(cfg.label)}</strong></td>
       <td>${condHtml}</td>
       <td>${platHtml}</td>
@@ -1484,7 +1744,7 @@ function renderSW(switches) {
       unassigned:'<i class="far fa-circle" style="font-size:.6rem;margin-right:4px;color:var(--muted)"></i>',
       undeployed:'<i class="far fa-circle" style="font-size:.6rem;margin-right:4px;color:var(--muted)"></i>',
     }[sw.op_status]||'';
-    return `<tr class="clickable" onclick='showSWDetail(${JSON.stringify(sw)})'>
+    return `<tr class="clickable" data-action="show-sw" data-key="${esc(storeActionObject('sw', sw))}">
       <td><strong>${esc(sw.label)}</strong>${sw.hostname?`<br><span style="font-size:.7rem;color:var(--muted)">${esc(sw.hostname)}</span>`:''}</td>
       <td><span class="role-badge ${roleClass}">${esc(sw.role||'—')}</span></td>
       <td><span class="mode-${sw.deploy_mode||'unknown'}">${esc(sw.deploy_mode||'—')}</span></td>
@@ -1551,7 +1811,7 @@ async function loadSWInterfaces(sw) {
             // Only physical ethernet/ip ports accept an operation-state change.
             const canSetState = ['ethernet','ip'].includes(port.type);
             const actionCell = canSetState
-              ? `<button class="btn-xs" title="Stage operation ${esc(nextState)} for ${esc(port.name)}" onclick='setSWInterfaceState(${JSON.stringify(sw.id)},${JSON.stringify(port.id)},${JSON.stringify(port.name)},${JSON.stringify(port.operation_state)},${JSON.stringify(nextState)})'><i class="fas ${actionIcon} me-1"></i>${actionLabel}</button>`
+              ? `<button class="btn-xs" title="Stage operation ${esc(nextState)} for ${esc(port.name)}" data-action="set-sw-interface" data-key="${esc(storeActionObject('sw-iface', {nodeId: sw.id, interfaceId: port.id, interfaceName: port.name, currentState: port.operation_state, operationState: nextState}))}"><i class="fas ${actionIcon} me-1"></i>${actionLabel}</button>`
               : '<span style="color:var(--muted);font-size:.7rem">—</span>';
             return `
             <tr>
@@ -1608,12 +1868,41 @@ function closeDrawer(instant) {
 }
 
 // ── Provisioning helpers ─────────────────────────────────────────────────────
-async function apiJson(url, opts={}) {
+function getStoredAppToken() {
+  return sessionStorage.getItem('apstraLabAppToken') || '';
+}
+
+function setStoredAppToken(token) {
+  if (token) sessionStorage.setItem('apstraLabAppToken', token);
+  else sessionStorage.removeItem('apstraLabAppToken');
+}
+
+function promptForAppToken() {
+  const token = window.prompt('Enter APP_TOKEN for write operations');
+  if (token === null) return '';
+  setStoredAppToken(token.trim());
+  return getStoredAppToken();
+}
+
+function isWriteMethod(method) {
+  return ['POST', 'PUT', 'PATCH', 'DELETE'].includes(String(method || 'GET').toUpperCase());
+}
+
+async function apiJson(url, opts={}, retryAuth=true) {
+  const method = String(opts.method || 'GET').toUpperCase();
+  const headers = {'Content-Type':'application/json', ...(opts.headers || {})};
+  const token = getStoredAppToken();
+  if (isWriteMethod(method) && token) headers['X-App-Token'] = token;
   const r = await fetch(url, {
-    headers: {'Content-Type':'application/json'},
     ...opts,
+    method,
+    headers,
   });
   const d = await r.json().catch(() => ({}));
+  if (r.status === 401 && retryAuth) {
+    if (!promptForAppToken()) throw new Error(d.error || 'APP_TOKEN is required');
+    return apiJson(url, opts, false);
+  }
   if (!r.ok || d.error) throw new Error(d.error || `HTTP ${r.status}`);
   return d;
 }
@@ -2337,6 +2626,126 @@ async function waitForDiffCompleted() {
     await new Promise(resolve => setTimeout(resolve, 1500));
   }
   throw new Error('Commit still processing after 30s — check Apstra GUI for deploy status');
+}
+
+// ── Apstra DB Backup / Restore ───────────────────────────────────────────────
+function dbCreds() {
+  return {
+    host: val('dbHost'),
+    port: Number(val('dbPort') || 22),
+    username: val('dbUser'),
+    password: document.getElementById('dbPass')?.value || ''
+  };
+}
+
+function openDbBackupModal() {
+  dbBackupModal.show();
+  refreshDbBackups();
+}
+
+function fmtBytes(n) {
+  n = Number(n || 0);
+  if (n > 1024*1024*1024) return (n/(1024*1024*1024)).toFixed(1) + ' GB';
+  if (n > 1024*1024) return (n/(1024*1024)).toFixed(1) + ' MB';
+  if (n > 1024) return (n/1024).toFixed(1) + ' KB';
+  return n + ' B';
+}
+
+async function refreshDbBackups() {
+  try {
+    const d = await apiJson('/api/db-backups');
+    setText('dbBackupDir', d.backup_dir ? `Local folder: ${d.backup_dir}` : '');
+    const backups = d.backups || [];
+    const tb = document.getElementById('tbody-db-backups');
+    const sel = document.getElementById('dbRestoreFile');
+    if (!backups.length) {
+      tb.innerHTML = emptyRow(4, 'No local Apstra DB backups yet');
+      sel.innerHTML = '<option value="">No backups</option>';
+    } else {
+      tb.innerHTML = backups.map(b => `<tr>
+        <td><div style="font-weight:700">${esc(b.file)}</div><div style="font-size:.68rem;color:var(--muted)">${esc(b.created_at || '')}</div></td>
+        <td>${esc(b.snapshot || '—')}<div style="font-size:.68rem;color:var(--muted)">${esc(b.host || '')}</div></td>
+        <td>${fmtBytes(b.size)}</td>
+        <td><button class="btn-xs" data-action="select-db-restore" data-file="${esc(b.file)}"><i class="fas fa-check me-1"></i>Select</button></td>
+      </tr>`).join('');
+      sel.innerHTML = backups.map(b => `<option value="${esc(b.file)}">${esc(b.file)}</option>`).join('');
+    }
+    renderDbJobs(d.jobs || [], d.schedules || []);
+  } catch(e) {
+    document.getElementById('tbody-db-backups').innerHTML = `<tr><td colspan="4" class="loading-msg" style="color:var(--red)">${esc(e.message)}</td></tr>`;
+  }
+}
+
+function renderDbJobs(jobs, schedules) {
+  const rows = [];
+  for (const j of jobs) {
+    const result = j.result ? (j.result.file || j.result.backup_file || j.result.snapshot || 'done') : (j.error || '');
+    rows.push(`<tr>
+      <td>${esc(j.kind || 'job')}</td>
+      <td><span class="${j.status==='failed'?'bd':(j.status==='completed'?'bg':'bm')}">${esc(j.status || '')}</span></td>
+      <td>${esc(j.started_at || '')}</td>
+      <td style="font-size:.72rem">${esc(result)}</td>
+    </tr>`);
+  }
+  for (const s of schedules) {
+    rows.push(`<tr>
+      <td>schedule</td>
+      <td><span class="${s.enabled?'bg':'bm'}">${s.enabled?'enabled':'disabled'}</span></td>
+      <td>${esc(s.next_run_at || '—')}</td>
+      <td style="font-size:.72rem">${esc(s.host || '')} · every ${esc(s.interval_minutes || '')} min
+        <button class="btn-xs ms-2" style="color:var(--red)" data-action="delete-db-schedule" data-id="${esc(s.id)}"><i class="fas fa-trash"></i></button>
+      </td>
+    </tr>`);
+  }
+  document.getElementById('tbody-db-jobs').innerHTML = rows.length ? rows.join('') : emptyRow(4, 'No jobs or schedules');
+}
+
+async function startDbBackup() {
+  const body = dbCreds();
+  if (!body.host || !body.username || !body.password) return toast('SSH host, username, and password are required', 'error');
+  try {
+    await apiJson('/api/db-backups/backup', {method:'POST', body:JSON.stringify(body)});
+    toast('Apstra DB backup job started');
+    setTimeout(refreshDbBackups, 1000);
+    setTimeout(refreshDbBackups, 6000);
+  } catch(e) { toast(e.message, 'error'); }
+}
+
+async function startDbRestore() {
+  const body = dbCreds();
+  body.backup_file = val('dbRestoreFile');
+  body.confirm = val('dbRestoreConfirm');
+  if (!body.backup_file) return toast('Select a backup file first', 'error');
+  if (body.confirm !== 'RESTORE') return toast('Type RESTORE to confirm database restore', 'error');
+  if (!confirm(`Restore Apstra database on ${body.host} from ${body.backup_file}?\n\nThis replaces the Apstra database and may restart services.`)) return;
+  try {
+    await apiJson('/api/db-backups/restore', {method:'POST', body:JSON.stringify(body)});
+    toast('Apstra DB restore job started');
+    setTimeout(refreshDbBackups, 1000);
+    setTimeout(refreshDbBackups, 10000);
+  } catch(e) { toast(e.message, 'error'); }
+}
+
+async function saveDbSchedule() {
+  const body = dbCreds();
+  body.interval_minutes = Number(val('dbSchedInterval') || 1440);
+  body.enabled = document.getElementById('dbSchedEnabled').checked;
+  delete body.password;
+  if (!body.host || !body.username) return toast('SSH host and username are required for schedule', 'error');
+  try {
+    await apiJson('/api/db-backups/schedules', {method:'POST', body:JSON.stringify(body)});
+    toast('Backup schedule saved');
+    refreshDbBackups();
+  } catch(e) { toast(e.message, 'error'); }
+}
+
+async function deleteDbSchedule(id) {
+  if (!confirm('Delete this backup schedule?')) return;
+  try {
+    await apiJson('/api/db-backups/schedules', {method:'POST', body:JSON.stringify({action:'delete', id})});
+    toast('Backup schedule deleted');
+    refreshDbBackups();
+  } catch(e) { toast(e.message, 'error'); }
 }
 
 // ── Utility ────────────────────────────────────────────────────────────────────

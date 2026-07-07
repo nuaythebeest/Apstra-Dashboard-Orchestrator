@@ -12,20 +12,128 @@ import os
 import time
 import threading
 import re
+import copy
+import json
+import logging
+import shlex
+import posixpath
+import secrets
+from datetime import datetime, timezone
+from pathlib import Path
+from logging.handlers import RotatingFileHandler
 from urllib.parse import quote
 import yaml
 import requests
 import urllib3
+import paramiko
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from flask import Flask, render_template, jsonify, request
+from flask import Flask, render_template, jsonify, request, g
 
-urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 app = Flask(__name__)
 
 FLASK_PORT  = int(os.environ.get("PORT", 8080))
 PODS_CONFIG = os.environ.get("PODS_CONFIG", "pods.yaml")
 MAX_WORKERS = 8
+BACKUP_DIR = Path(os.environ.get("APSTRA_BACKUP_DIR", "apstra_backups")).resolve()
+SCHEDULE_FILE = Path(os.environ.get("APSTRA_BACKUP_SCHEDULE_FILE", "apstra_backup_schedules.json")).resolve()
+AUDIT_LOG_FILE = Path(os.environ.get("AUDIT_LOG_FILE", "audit.log")).resolve()
+APP_TOKEN = os.environ.get("APP_TOKEN", "")
+
+
+def env_truthy(name, default=False):
+    value = os.environ.get(name)
+    if value is None:
+        return default
+    return str(value).strip().lower() in {"1", "true", "yes", "on"}
+
+
+APSTRA_VERIFY = env_truthy("APSTRA_VERIFY", default=False)
+if not APSTRA_VERIFY:
+    urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+
+
+def setup_audit_logger():
+    logger = logging.getLogger("apstra_lab_audit")
+    logger.setLevel(logging.INFO)
+    logger.propagate = False
+    if not logger.handlers:
+        AUDIT_LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
+        handler = RotatingFileHandler(AUDIT_LOG_FILE, maxBytes=5 * 1024 * 1024, backupCount=3)
+        handler.setFormatter(logging.Formatter("%(message)s"))
+        logger.addHandler(handler)
+    return logger
+
+
+audit_logger = setup_audit_logger()
+
+
+REDACT_KEYS = ("password", "token", "secret", "auth", "key")
+
+
+def redact_value(key, value):
+    if any(marker in str(key).lower() for marker in REDACT_KEYS):
+        return "********"
+    if isinstance(value, dict):
+        return {k: redact_value(k, v) for k, v in value.items()}
+    if isinstance(value, list):
+        return {"type": "list", "count": len(value)}
+    if isinstance(value, str):
+        return value if len(value) <= 120 else f"{value[:120]}...({len(value)} chars)"
+    return value
+
+
+def summarize_request_payload():
+    if request.is_json:
+        data = request.get_json(silent=True)
+        if isinstance(data, dict):
+            return {
+                "type": "json",
+                "keys": sorted(data.keys()),
+                "values": {k: redact_value(k, v) for k, v in data.items()},
+            }
+        if isinstance(data, list):
+            return {"type": "json-list", "count": len(data)}
+    if request.form:
+        return {"type": "form", "keys": sorted(request.form.keys())}
+    if request.content_length:
+        return {"type": "body", "content_length": request.content_length}
+    return {"type": "empty"}
+
+
+def is_mutating_request():
+    return request.method in {"POST", "PUT", "PATCH", "DELETE"}
+
+
+@app.before_request
+def require_token_for_write_routes():
+    g.audit_start = time.time()
+    if not is_mutating_request():
+        return None
+    if not APP_TOKEN:
+        return jsonify({"error": "APP_TOKEN is required for write operations"}), 503
+    supplied = request.headers.get("X-App-Token", "")
+    if not secrets.compare_digest(supplied, APP_TOKEN):
+        return jsonify({"error": "Valid X-App-Token is required"}), 401
+    return None
+
+
+@app.after_request
+def audit_write_routes(response):
+    if is_mutating_request():
+        started = getattr(g, "audit_start", time.time())
+        event = {
+            "ts": utc_now_iso(),
+            "method": request.method,
+            "path": request.path,
+            "endpoint": request.endpoint,
+            "remote_addr": request.headers.get("X-Forwarded-For", request.remote_addr),
+            "status": response.status_code,
+            "duration_ms": int((time.time() - started) * 1000),
+            "payload": summarize_request_payload(),
+        }
+        audit_logger.info(json.dumps(event, sort_keys=True))
+    return response
 
 
 # ─── Load POD configuration ───────────────────────────────────────────────────
@@ -58,7 +166,7 @@ class ApstraSession:
 
         self._lock    = threading.Lock()
         self._session = requests.Session()
-        self._session.verify = False
+        self._session.verify = APSTRA_VERIFY
         self.connected = False
         self.error     = None
 
@@ -176,6 +284,290 @@ def as_items(data):
     return []
 
 
+# ─── Apstra DB Backup / Restore over SSH ─────────────────────────────────────
+_backup_jobs = {}
+_backup_jobs_lock = threading.Lock()
+_schedule_lock = threading.Lock()
+
+
+def utc_now_iso():
+    return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def safe_slug(value):
+    value = re.sub(r"^https?://", "", str(value or ""), flags=re.I).strip().strip("/")
+    value = re.sub(r"[^A-Za-z0-9_.-]+", "_", value)
+    return value.strip("_") or "apstra"
+
+
+def backup_meta_path(backup_path):
+    return Path(str(backup_path) + ".json")
+
+
+def load_json_file(path, default):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except Exception:
+        return copy.deepcopy(default)
+
+
+def write_json_file(path, data):
+    tmp = Path(str(path) + ".tmp")
+    with open(tmp, "w") as f:
+        json.dump(data, f, indent=2, sort_keys=True)
+    tmp.replace(path)
+
+
+def read_backup_schedules():
+    with _schedule_lock:
+        data = load_json_file(SCHEDULE_FILE, {"schedules": []})
+        schedules = data.get("schedules") or []
+        sanitized = []
+        changed = False
+        for sched in schedules:
+            safe = dict(sched)
+            if "password" in safe:
+                safe.pop("password", None)
+                changed = True
+            sanitized.append(safe)
+        if changed:
+            write_json_file(SCHEDULE_FILE, {"schedules": sanitized})
+        return sanitized
+
+
+def write_backup_schedules(schedules):
+    with _schedule_lock:
+        sanitized = []
+        for sched in schedules:
+            safe = dict(sched)
+            safe.pop("password", None)
+            sanitized.append(safe)
+        write_json_file(SCHEDULE_FILE, {"schedules": sanitized})
+
+
+def ssh_client(host, username, password, port=22):
+    client = paramiko.SSHClient()
+    client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+    client.connect(
+        hostname=host,
+        port=int(port or 22),
+        username=username,
+        password=password,
+        timeout=15,
+        banner_timeout=30,
+        auth_timeout=30,
+        look_for_keys=False,
+        allow_agent=False,
+    )
+    return client
+
+
+def ssh_run(client, command, password=None, timeout=900, sudo=False):
+    if sudo:
+        command = "sudo -S -p '' " + command
+    stdin, stdout, stderr = client.exec_command(command, timeout=timeout, get_pty=sudo)
+    if sudo and password:
+        stdin.write(password + "\n")
+        stdin.flush()
+    out = stdout.read().decode("utf-8", "replace")
+    err = stderr.read().decode("utf-8", "replace")
+    code = stdout.channel.recv_exit_status()
+    if code != 0:
+        detail = (out + "\n" + err).strip()
+        raise RuntimeError(f"SSH command failed ({code}): {command}\n{detail[-2000:]}")
+    return out, err
+
+
+def newest_snapshot_dir(client, password):
+    cmd = "find /var/lib/aos/snapshot -maxdepth 1 -mindepth 1 -type d -printf '%T@ %p\\n' | sort -nr | head -1 | cut -d' ' -f2-"
+    out, _ = ssh_run(client, f"bash -lc {shlex.quote(cmd)}", password=password, sudo=True)
+    path = out.strip().splitlines()[-1].strip() if out.strip() else ""
+    if not path or not path.startswith("/var/lib/aos/snapshot/"):
+        raise RuntimeError(f"Could not discover Apstra snapshot directory; got: {out!r}")
+    return path
+
+
+def list_local_backups():
+    BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+    rows = []
+    for path in sorted(BACKUP_DIR.glob("*.tar.gz"), key=lambda p: p.stat().st_mtime, reverse=True):
+        meta = load_json_file(backup_meta_path(path), {})
+        rows.append({
+            "file": path.name,
+            "path": str(path),
+            "size": path.stat().st_size,
+            "created_at": meta.get("created_at") or datetime.fromtimestamp(path.stat().st_mtime).isoformat(timespec="seconds"),
+            "host": meta.get("host") or "",
+            "snapshot": meta.get("snapshot") or "",
+            "source": meta.get("source") or "manual",
+        })
+    return rows
+
+
+def run_apstra_db_backup(host, username, password, port=22, source="manual"):
+    """Run aos_backup remotely and download a timestamped snapshot tarball locally."""
+    if not host or not username or not password:
+        raise ValueError("host, username, and password are required")
+    BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+    started = utc_now_iso()
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    remote_tar = f"/tmp/alm_apstra_backup_{ts}_{os.getpid()}.tar.gz"
+    client = ssh_client(host, username, password, port)
+    try:
+        backup_out, backup_err = ssh_run(client, "aos_backup", password=password, sudo=True, timeout=1800)
+        snapshot_path = newest_snapshot_dir(client, password)
+        snapshot_name = posixpath.basename(snapshot_path.rstrip("/"))
+        verify_cmd = f"test -f {shlex.quote(snapshot_path)}/aos.data.tar.gz && test -x {shlex.quote(snapshot_path)}/aos_restore"
+        ssh_run(client, f"bash -lc {shlex.quote(verify_cmd)}", password=password, sudo=True)
+        tar_cmd = f"tar -C {shlex.quote(snapshot_path)} -czf {shlex.quote(remote_tar)} . && chmod 0644 {shlex.quote(remote_tar)}"
+        ssh_run(client, f"bash -lc {shlex.quote(tar_cmd)}", password=password, sudo=True, timeout=900)
+        local_name = f"apstra_db_{safe_slug(host)}_{ts}_{safe_slug(snapshot_name)}.tar.gz"
+        local_path = BACKUP_DIR / local_name
+        sftp = client.open_sftp()
+        try:
+            sftp.get(remote_tar, str(local_path))
+        finally:
+            sftp.close()
+        if not local_path.exists() or local_path.stat().st_size <= 0:
+            raise RuntimeError(f"Backup download failed or empty: {local_path}")
+        meta = {
+            "created_at": utc_now_iso(),
+            "started_at": started,
+            "host": host,
+            "port": int(port or 22),
+            "username": username,
+            "snapshot": snapshot_name,
+            "snapshot_path": snapshot_path,
+            "file": local_path.name,
+            "size": local_path.stat().st_size,
+            "source": source,
+            "backup_output_tail": (backup_out + "\n" + backup_err).strip()[-3000:],
+        }
+        write_json_file(backup_meta_path(local_path), meta)
+        return meta
+    finally:
+        try:
+            ssh_run(client, f"rm -f {shlex.quote(remote_tar)}", password=password, sudo=True, timeout=30)
+        except Exception:
+            pass
+        client.close()
+
+
+def run_apstra_db_restore(host, username, password, backup_file, port=22):
+    """Upload a local backup tarball and run its aos_restore script remotely."""
+    if not host or not username or not password:
+        raise ValueError("host, username, and password are required")
+    backup_path = (BACKUP_DIR / backup_file).resolve()
+    if BACKUP_DIR not in backup_path.parents or not backup_path.exists() or backup_path.suffixes[-2:] != [".tar", ".gz"]:
+        raise ValueError("backup_file must be one of the local .tar.gz backups")
+    restore_id = f"alm_restore_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{os.getpid()}"
+    remote_tar = f"/tmp/{restore_id}.tar.gz"
+    remote_dir = f"/tmp/{restore_id}"
+    client = ssh_client(host, username, password, port)
+    restore_output = ""
+    try:
+        sftp = client.open_sftp()
+        try:
+            sftp.put(str(backup_path), remote_tar)
+        finally:
+            sftp.close()
+        prep = (
+            f"rm -rf {shlex.quote(remote_dir)} && mkdir -p {shlex.quote(remote_dir)} && "
+            f"tar -xzf {shlex.quote(remote_tar)} -C {shlex.quote(remote_dir)} && "
+            f"test -f {shlex.quote(remote_dir)}/aos.data.tar.gz && "
+            f"test -f {shlex.quote(remote_dir)}/aos_restore && chmod +x {shlex.quote(remote_dir)}/aos_restore"
+        )
+        ssh_run(client, f"bash -lc {shlex.quote(prep)}", password=password, sudo=True, timeout=900)
+        out, err = ssh_run(client, f"bash {shlex.quote(remote_dir)}/aos_restore", password=password, sudo=True, timeout=2400)
+        restore_output = (out + "\n" + err).strip()
+        try:
+            status_out, _ = ssh_run(client, "service aos status --no-pager || service aos status", password=password, sudo=True, timeout=120)
+        except Exception as e:
+            status_out = f"status check failed after restore: {e}"
+        return {
+            "restored_at": utc_now_iso(),
+            "host": host,
+            "backup_file": backup_path.name,
+            "restore_output_tail": restore_output[-5000:],
+            "service_status_tail": status_out[-3000:],
+        }
+    finally:
+        try:
+            ssh_run(client, f"rm -rf {shlex.quote(remote_dir)} {shlex.quote(remote_tar)}", password=password, sudo=True, timeout=30)
+        except Exception:
+            pass
+        client.close()
+
+
+def new_backup_job(kind, fn, *args, **kwargs):
+    job_id = f"job-{int(time.time())}-{os.getpid()}-{len(_backup_jobs)+1}"
+    job = {"id": job_id, "kind": kind, "status": "running", "started_at": utc_now_iso(), "result": None, "error": None}
+    with _backup_jobs_lock:
+        _backup_jobs[job_id] = job
+
+    def worker():
+        try:
+            job["result"] = fn(*args, **kwargs)
+            job["status"] = "completed"
+        except Exception as e:
+            job["error"] = str(e)
+            job["status"] = "failed"
+        finally:
+            job["finished_at"] = utc_now_iso()
+
+    threading.Thread(target=worker, daemon=True).start()
+    return job
+
+
+def backup_scheduler_loop():
+    while True:
+        try:
+            now = time.time()
+            schedules = read_backup_schedules()
+            changed = False
+            for sched in schedules:
+                if not sched.get("enabled"):
+                    continue
+                interval = max(int(sched.get("interval_minutes") or 60), 1)
+                next_run = float(sched.get("next_run_epoch") or 0)
+                if next_run and now < next_run:
+                    continue
+                if sched.get("running"):
+                    continue
+                sched["running"] = True
+                changed = True
+
+                def run_one(schedule_id=sched["id"]):
+                    current = read_backup_schedules()
+                    item = next((s for s in current if s.get("id") == schedule_id), None)
+                    if not item:
+                        return
+                    try:
+                        result = run_apstra_db_backup(
+                            item.get("host"), item.get("username"), os.environ.get("BACKUP_SSH_PASSWORD", ""),
+                            item.get("port") or 22, source=f"schedule:{schedule_id}"
+                        )
+                        item["last_status"] = "completed"
+                        item["last_result"] = {"file": result.get("file"), "snapshot": result.get("snapshot"), "created_at": result.get("created_at")}
+                    except Exception as e:
+                        item["last_status"] = "failed"
+                        item["last_error"] = str(e)
+                    item["last_run_at"] = utc_now_iso()
+                    item["running"] = False
+                    item["next_run_epoch"] = time.time() + max(int(item.get("interval_minutes") or 60), 1) * 60
+                    item["next_run_at"] = datetime.fromtimestamp(item["next_run_epoch"], timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+                    current = [item if s.get("id") == schedule_id else s for s in current]
+                    write_backup_schedules(current)
+
+                threading.Thread(target=run_one, daemon=True).start()
+            if changed:
+                write_backup_schedules(schedules)
+        except Exception:
+            pass
+        time.sleep(15)
+
+
 def as_int(value, default=None):
     if value in (None, ""):
         return default
@@ -210,6 +602,518 @@ def assign_resource_group(session, blueprint_id, resource_type, group_name, pool
     updated = session.put(f"/blueprints/{blueprint_id}/resource_groups/{resource_type}/{encoded_group}", body)
     read_back = session.get(f"/blueprints/{blueprint_id}/resource_groups/{resource_type}/{encoded_group}")
     return {"updated": updated, "read_back": read_back, "payload": body}
+
+
+# ── Predefined Configlets ─────────────────────────────────────────────────────
+MIRROR_LOCAL_TEMPLATE = """{% if "mirror-source" in (interface.values() | map(attribute="tags") | join(",")) and
+      "mirror-output" in (interface.values() | map(attribute="tags") | join(",")) %}
+
+forwarding-options {
+    analyzer {
+        LOCAL-SPAN {
+            input {
+                ingress {
+{% for if_name, if_param in interface.items() %}
+{% if "mirror-source" in (if_param["tags"] | default([])) %}
+                    interface {{ if_param["intfName"] }}.0;
+{% endif %}
+{% endfor %}
+                }
+                egress {
+{% for if_name, if_param in interface.items() %}
+{% if "mirror-source" in (if_param["tags"] | default([])) %}
+                    interface {{ if_param["intfName"] }}.0;
+{% endif %}
+{% endfor %}
+                }
+            }
+            output {
+{% for if_name, if_param in interface.items() %}
+{% if "mirror-output" in (if_param["tags"] | default([])) %}
+                interface {{ if_param["intfName"] }}.0;
+{% endif %}
+{% endfor %}
+            }
+        }
+    }
+}
+
+interfaces {
+{% for if_name, if_param in interface.items() %}
+{% if "mirror-output" in (if_param["tags"] | default([])) %}
+    {{ if_param["intfName"] }} {
+        unit 0 {
+            delete: family inet;
+            family ethernet-switching;
+        }
+    }
+{% endif %}
+{% endfor %}
+}
+
+{% endif %}"""
+
+MIRROR_REMOTE_TEMPLATE = """{% if "mirror-source" in (interface.values() | map(attribute="tags") | join(",")) %}
+
+forwarding-options {
+    analyzer {
+        REMOTE-SPAN {
+            input {
+                ingress {
+{% for if_name, if_param in interface.items() %}
+{% if "mirror-source" in (if_param["tags"] | default([])) %}
+                    interface {{ if_param["intfName"] }}.0;
+{% endif %}
+{% endfor %}
+                }
+                egress {
+{% for if_name, if_param in interface.items() %}
+{% if "mirror-source" in (if_param["tags"] | default([])) %}
+                    interface {{ if_param["intfName"] }}.0;
+{% endif %}
+{% endfor %}
+                }
+            }
+            output {
+                ip-address {{ output_ip_address }};
+            }
+        }
+    }
+}
+
+{% endif %}"""
+
+MIRROR_SELECTIVE_TEMPLATE = """{% set cfg = mirror_filter_config | default({}) %}
+{% set filter_name = cfg.get('filter_name', 'MIRROR-SELECTIVE') %}
+{% set group_name = cfg.get('group_name') %}
+{% set interfaces = cfg.get('interfaces', []) %}
+{% set analyzer = cfg.get('analyzer') %}
+{% set terms = cfg.get('terms', []) %}
+{% set final_term = cfg.get('final_term_name', 'ACCEPT-OTHER-TRAFFIC') %}
+{% set prefix = ('set groups ' ~ group_name ~ ' ') if group_name else 'set ' %}
+
+{% for if_name in interfaces %}
+set interfaces {{ if_name }} unit 0 family ethernet-switching filter input {{ filter_name }}
+{% endfor %}
+
+{% if analyzer and analyzer.get('instance_name') and analyzer.get('output_interface') %}
+set forwarding-options port-mirroring instance {{ analyzer.get('instance_name') }} family ethernet-switching output interface {{ analyzer.get('output_interface') }}
+{% endif %}
+
+{% for term in terms %}
+{% if term.get('source_ip') %}
+{{ prefix }}firewall family ethernet-switching filter {{ filter_name }} term {{ term.get('name') }} from ip-source-address {{ term.get('source_ip') }}
+{% endif %}
+{% if term.get('dest_ip') %}
+{{ prefix }}firewall family ethernet-switching filter {{ filter_name }} term {{ term.get('name') }} from ip-destination-address {{ term.get('dest_ip') }}
+{% endif %}
+{% if term.get('protocol') %}
+{{ prefix }}firewall family ethernet-switching filter {{ filter_name }} term {{ term.get('name') }} from ip-protocol {{ term.get('protocol') }}
+{% endif %}
+{% if term.get('source_port') %}
+{{ prefix }}firewall family ethernet-switching filter {{ filter_name }} term {{ term.get('name') }} from source-port {{ term.get('source_port') }}
+{% endif %}
+{% if term.get('dest_port') %}
+{{ prefix }}firewall family ethernet-switching filter {{ filter_name }} term {{ term.get('name') }} from destination-port {{ term.get('dest_port') }}
+{% endif %}
+{{ prefix }}firewall family ethernet-switching filter {{ filter_name }} term {{ term.get('name') }} then accept
+{% if term.get('mirror') and analyzer and analyzer.get('instance_name') %}
+{{ prefix }}firewall family ethernet-switching filter {{ filter_name }} term {{ term.get('name') }} then port-mirror-instance {{ analyzer.get('instance_name') }}
+{% endif %}
+{% if term.get('count') %}
+{{ prefix }}firewall family ethernet-switching filter {{ filter_name }} term {{ term.get('name') }} then count {{ term.get('name') }}
+{% endif %}
+{% endfor %}
+
+{{ prefix }}firewall family ethernet-switching filter {{ filter_name }} term {{ final_term }} then accept
+
+{% if group_name %}
+set apply-groups {{ group_name }}
+{% endif %}"""
+
+NETWORK_ISOLATION_TEMPLATE = """
+protocols {
+    network-isolation {
+        group network-isolation {
+            detection {
+                hold-time {
+                    up 30000;
+                }
+                service-tracking core-isolation;
+            }
+            service-tracking-action link-down;
+        }
+    }
+}
+"""
+
+BGP_LOCAL_PREF_TEMPLATE = """{% if localpref_bgp_peers %}
+policy-options {
+{% for session_name, session in bgp_sessions.items() %}
+{% if session.role == "leaf_router" and session.dest_ip in localpref_bgp_peers %}
+    policy-statement APSTRA-LOCALPREF-{{ localpref_bgp_peers[session.dest_ip] }}-{{ session.dest_ip | replace('.', '-') }} {
+        term set-local-pref {
+            then {
+                local-preference {{ localpref_bgp_peers[session.dest_ip] }};
+                next policy;
+            }
+        }
+    }
+{% endif %}
+{% endfor %}
+}
+routing-instances {
+{% for session_name, session in bgp_sessions.items() %}
+{% if session.role == "leaf_router" and session.dest_ip in localpref_bgp_peers %}
+    {{ session.vrf_name }} {
+        protocols {
+            bgp {
+                group l3rtr {
+                    neighbor {{ session.dest_ip }} {
+                        import [ APSTRA-LOCALPREF-{{ localpref_bgp_peers[session.dest_ip] }}-{{ session.dest_ip | replace('.', '-') }} {{ session.route_map_in }} ];
+                    }
+                }
+            }
+        }
+    }
+{% endif %}
+{% endfor %}
+}
+{% endif %}"""
+
+BGP_AS_PREPEND_TEMPLATE = """{% set peers = as_prepend_bgp_peers | default({}) %}
+{% if peers is mapping and peers.get("vrf") %}
+policy-options {
+{% for session_name, session in bgp_sessions.items() %}
+{% set prepend_value = peers.get(session.dest_ip) %}
+{% set prepend_vrf = peers.get("vrf") %}
+{% if session.role == "leaf_router" and prepend_vrf == session.vrf_name and prepend_value is string and prepend_value | trim and (prepend_value | replace(" ", "") | int) > 0 %}
+    policy-statement APSTRA-ASPREPEND-{{ session.dest_ip | replace('.', '-') }} {
+        term prepend {
+            then {
+                as-path-prepend "{{ prepend_value | trim }}";
+                next policy;
+            }
+        }
+    }
+{% endif %}
+{% endfor %}
+}
+routing-instances {
+{% for session_name, session in bgp_sessions.items() %}
+{% set prepend_value = peers.get(session.dest_ip) %}
+{% set prepend_vrf = peers.get("vrf") %}
+{% if session.role == "leaf_router" and prepend_vrf == session.vrf_name and prepend_value is string and prepend_value | trim and (prepend_value | replace(" ", "") | int) > 0 %}
+    {{ session.vrf_name }} {
+        protocols {
+            bgp {
+                group l3rtr {
+                    neighbor {{ session.dest_ip }} {
+                        export [ APSTRA-ASPREPEND-{{ session.dest_ip | replace('.', '-') }} {{ session.route_map_out }} ];
+                    }
+                }
+            }
+        }
+    }
+{% endif %}
+{% endfor %}
+}
+{% endif %}"""
+
+PREDEFINED_CONFIGLETS = [
+    {
+        "id": "mirror-local",
+        "label": "Mirror Local",
+        "description": "Local SPAN. Uses interface tags mirror-source and mirror-output.",
+        "condition": 'role in ["leaf"]',
+        "configlet": {
+            "display_name": "Mirror Local",
+            "generators": [{
+                "config_style": "junos",
+                "section": "system",
+                "template_text": MIRROR_LOCAL_TEMPLATE,
+                "negation_template_text": "",
+                "render_style": "standard",
+            }],
+        },
+    },
+    {
+        "id": "mirror-remote",
+        "label": "Mirror Remote",
+        "description": "Remote SPAN. Uses mirror-source tag and output_ip_address property.",
+        "condition": 'role in ["leaf"]',
+        "property_set": {
+            "label": "Mirror Remote Properties",
+            "values": {"output_ip_address": "10.255.255.1"},
+        },
+        "configlet": {
+            "display_name": "Mirror Remote",
+            "generators": [{
+                "config_style": "junos",
+                "section": "system",
+                "template_text": MIRROR_REMOTE_TEMPLATE,
+                "negation_template_text": "",
+                "render_style": "standard",
+            }],
+        },
+    },
+    {
+        "id": "mirror-selective",
+        "label": "Mirror Selective",
+        "description": "Selective L2 mirror filter using mirror_filter_config property values.",
+        "condition": 'role in ["leaf"]',
+        "property_set": {
+            "label": "Mirror Selective Properties",
+            "values": {
+                "mirror_filter_config": {
+                    "filter_name": "MIRROR-SELECTIVE",
+                    "group_name": "FILTER-BY-SRC-IP",
+                    "interfaces": ["xe-0/0/0"],
+                    "analyzer": {
+                        "instance_name": "SCB-MIRROR",
+                        "output_interface": "xe-0/0/50:0.0",
+                    },
+                    "terms": [{
+                        "name": "FILTER-BY-SRC-IP",
+                        "source_ip": "10.192.253.251/32",
+                        "mirror": True,
+                        "count": True,
+                    }],
+                    "final_term_name": "ACCEPT-OTHER-TRAFFIC",
+                }
+            },
+        },
+        "configlet": {
+            "display_name": "Mirror Selective",
+            "generators": [{
+                "config_style": "junos",
+                "section": "set_based_system",
+                "template_text": MIRROR_SELECTIVE_TEMPLATE,
+                "negation_template_text": "",
+                "render_style": "standard",
+            }],
+        },
+    },
+    {
+        "id": "network-isolation",
+        "label": "Network Isolation",
+        "description": "Junos network-isolation service-tracking profile.",
+        "condition": 'role in ["leaf"]',
+        "configlet": {
+            "display_name": "Network Isolation",
+            "generators": [{
+                "config_style": "junos",
+                "section": "system",
+                "template_text": NETWORK_ISOLATION_TEMPLATE,
+                "negation_template_text": "",
+                "render_style": "standard",
+            }],
+        },
+    },
+    {
+        "id": "bgp-local-pref",
+        "label": "BGP LocalPref from CT Tags",
+        "description": "Inbound BGP local-pref overlay. Edit localpref_bgp_peers to map peer IPs to local preference values.",
+        "condition": 'label in ["leaf1", "leaf2"]',
+        "property_set": {
+            "label": "BGP LocalPref from CT Tags",
+            "label_template": "BGP LocalPref from CT Tags - {blueprint_id}",
+            "values": {
+                "localpref_bgp_peers": {
+                    "10.20.20.2": 200,
+                    "10.20.20.6": 100,
+                }
+            },
+        },
+        "configlet": {
+            "display_name": "BGP LocalPref from CT Tags",
+            "generators": [{
+                "config_style": "junos",
+                "section": "system",
+                "template_text": BGP_LOCAL_PREF_TEMPLATE,
+                "negation_template_text": "",
+                "render_style": "standard",
+            }],
+        },
+    },
+    {
+        "id": "bgp-as-prepend",
+        "label": "BGP AS Prepend from CT Tags",
+        "description": "Outbound BGP AS-path prepend overlay. Use CT tag AS-Prepend and edit as_prepend_bgp_peers peer/vrf values.",
+        "condition": 'label in ["leaf2"]',
+        "property_set": {
+            "label": "BGP AS Prepend from CT Tags",
+            "label_template": "BGP AS Prepend from CT Tags - {blueprint_id}",
+            "values": {
+                "as_prepend_bgp_peers": {
+                    "10.20.20.6": "65000 65000 65000",
+                    "vrf": "red",
+                }
+            },
+        },
+        "configlet": {
+            "display_name": "BGP AS Prepend from CT Tags",
+            "generators": [{
+                "config_style": "junos",
+                "section": "system",
+                "template_text": BGP_AS_PREPEND_TEMPLATE,
+                "negation_template_text": "",
+                "render_style": "standard",
+            }],
+        },
+    },
+]
+PREDEFINED_CONFIGLETS_BY_ID = {p["id"]: p for p in PREDEFINED_CONFIGLETS}
+
+
+def _configlet_property_label(blueprint_id, preset):
+    ps = preset.get("property_set") or {}
+    if ps.get("label_template"):
+        return ps["label_template"].format(blueprint_id=blueprint_id)
+    return f"ALM {ps.get('label') or preset['label']} - {blueprint_id}"
+
+
+def _find_by_label(items, label):
+    for item in items or []:
+        if (item.get("label") or item.get("display_name")) == label:
+            return item
+    return None
+
+
+def ensure_blueprint_property_set(session, blueprint_id, preset):
+    ps = preset.get("property_set")
+    if not ps:
+        return None
+
+    label = _configlet_property_label(blueprint_id, preset)
+    values = copy.deepcopy(ps.get("values") or {})
+    keys = list(values.keys())
+
+    global_sets = as_items(session.get("/property-sets"))
+    existing = _find_by_label(global_sets, label)
+    if existing:
+        ps_id = existing.get("id")
+        session.put(f"/property-sets/{ps_id}", {"label": label, "values": values})
+    else:
+        created = session.post("/property-sets", {"label": label, "values": values})
+        ps_id = created.get("id")
+    if not ps_id:
+        raise ValueError(f"Could not create property set for {preset['label']}")
+
+    imported_sets = as_items(session.get(f"/blueprints/{blueprint_id}/property-sets"))
+    if any(item.get("id") == ps_id for item in imported_sets):
+        session.put(f"/blueprints/{blueprint_id}/property-sets/{ps_id}", {"keys": keys})
+        action = "reimported"
+    else:
+        session.post(f"/blueprints/{blueprint_id}/property-sets", {"id": ps_id, "keys": keys})
+        action = "imported"
+    return {"id": ps_id, "label": label, "keys": keys, "action": action}
+
+
+def configlet_payload_from_preset(preset, condition=None):
+    return {
+        "condition": condition or preset.get("condition") or 'role in ["leaf"]',
+        "label": preset["label"],
+        "configlet": copy.deepcopy(preset["configlet"]),
+    }
+
+
+def preview_configlet(session, blueprint_id, configlet_id):
+    try:
+        preview = session.get(f"/blueprints/{blueprint_id}/configlet-previews/{configlet_id}")
+        rendered = (preview.get("rendered_configlet") or {}).get("junos") or []
+        missing = []
+        errors = []
+        config_chars = 0
+        for item in rendered:
+            config_chars += len(item.get("config") or "")
+            missing.extend(item.get("missing_variables") or [])
+            missing.extend(item.get("negation_missing_variables") or [])
+            err = item.get("errors") or {}
+            if err:
+                errors.append(err)
+        return {
+            "ok": not missing and not errors,
+            "missing_variables": sorted({str(v) for v in missing}),
+            "errors": errors,
+            "application_scope": preview.get("application_scope") or {},
+            "rendered_items": len(rendered),
+            "config_chars": config_chars,
+        }
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+def blueprint_configlet_map(session, blueprint_id):
+    items = as_items(session.get(f"/blueprints/{blueprint_id}/configlets"))
+    out = {}
+    for item in items:
+        label = item.get("label") or (item.get("configlet") or {}).get("display_name")
+        if label:
+            out[label] = item
+    return out
+
+
+def apply_predefined_configlet(session, blueprint_id, preset_id, condition=None):
+    preset = PREDEFINED_CONFIGLETS_BY_ID.get(preset_id)
+    if not preset:
+        raise ValueError(f"Unknown configlet preset: {preset_id}")
+    property_set = ensure_blueprint_property_set(session, blueprint_id, preset)
+    payload = configlet_payload_from_preset(preset, condition)
+    existing = blueprint_configlet_map(session, blueprint_id).get(preset["label"])
+    if existing:
+        configlet_id = existing.get("id")
+        session.put(f"/blueprints/{blueprint_id}/configlets/{configlet_id}", payload)
+        action = "updated"
+    else:
+        created = session.post(f"/blueprints/{blueprint_id}/configlets", payload)
+        configlet_id = created.get("id")
+        action = "created"
+    time.sleep(0.3)
+    return {
+        "preset_id": preset_id,
+        "label": preset["label"],
+        "configlet_id": configlet_id,
+        "action": action,
+        "property_set": property_set,
+        "preview": preview_configlet(session, blueprint_id, configlet_id) if configlet_id else None,
+    }
+
+
+def remove_predefined_configlet(session, blueprint_id, preset_id):
+    preset = PREDEFINED_CONFIGLETS_BY_ID.get(preset_id)
+    if not preset:
+        raise ValueError(f"Unknown configlet preset: {preset_id}")
+    existing = blueprint_configlet_map(session, blueprint_id).get(preset["label"])
+    removed = False
+    configlet_id = None
+    if existing:
+        configlet_id = existing.get("id")
+        session._write("DELETE", f"/blueprints/{blueprint_id}/configlets/{configlet_id}", None)
+        removed = True
+
+    property_removed = False
+    global_property_removed = False
+    if preset.get("property_set"):
+        label = _configlet_property_label(blueprint_id, preset)
+        imported_sets = as_items(session.get(f"/blueprints/{blueprint_id}/property-sets"))
+        imported = _find_by_label(imported_sets, label)
+        if imported and imported.get("id"):
+            session._write("DELETE", f"/blueprints/{blueprint_id}/property-sets/{imported['id']}", None)
+            property_removed = True
+        global_sets = as_items(session.get("/property-sets"))
+        global_ps = _find_by_label(global_sets, label)
+        if global_ps and global_ps.get("id"):
+            session._write("DELETE", f"/property-sets/{global_ps['id']}", None)
+            global_property_removed = True
+    return {
+        "preset_id": preset_id,
+        "label": preset["label"],
+        "configlet_id": configlet_id,
+        "removed": removed,
+        "property_set_removed": property_removed,
+        "global_property_set_removed": global_property_removed,
+    }
 
 
 def leaf_loopback_group_name(security_zone_id):
@@ -549,6 +1453,107 @@ def api_pods():
                     "total_devices": 0, "total_blueprints": 0,
                 }
     return jsonify({"pods": results, "timestamp": time.time()})
+
+
+@app.route("/api/db-backups")
+def api_db_backups():
+    try:
+        with _backup_jobs_lock:
+            jobs = sorted(_backup_jobs.values(), key=lambda j: j.get("started_at", ""), reverse=True)[:20]
+        schedules = []
+        for sched in read_backup_schedules():
+            safe = dict(sched)
+            if safe.get("password"):
+                safe["password"] = "********"
+            schedules.append(safe)
+        return jsonify({
+            "backup_dir": str(BACKUP_DIR),
+            "backups": list_local_backups(),
+            "jobs": jobs,
+            "schedules": schedules,
+        })
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+
+@app.route("/api/db-backups/backup", methods=["POST"])
+def api_db_backup_run():
+    try:
+        data = request.get_json(silent=True) or {}
+        job = new_backup_job(
+            "backup",
+            run_apstra_db_backup,
+            (data.get("host") or "").strip(),
+            (data.get("username") or "").strip(),
+            data.get("password") or "",
+            int(data.get("port") or 22),
+            "manual",
+        )
+        return jsonify({"job": job})
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+
+@app.route("/api/db-backups/restore", methods=["POST"])
+def api_db_backup_restore():
+    try:
+        data = request.get_json(silent=True) or {}
+        if (data.get("confirm") or "").strip() != "RESTORE":
+            return jsonify({"error": "Type RESTORE to confirm database restore"}), 400
+        job = new_backup_job(
+            "restore",
+            run_apstra_db_restore,
+            (data.get("host") or "").strip(),
+            (data.get("username") or "").strip(),
+            data.get("password") or "",
+            data.get("backup_file") or "",
+            int(data.get("port") or 22),
+        )
+        return jsonify({"job": job})
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+
+@app.route("/api/db-backups/schedules", methods=["POST"])
+def api_db_backup_schedule_save():
+    try:
+        data = request.get_json(silent=True) or {}
+        action = (data.get("action") or "upsert").strip().lower()
+        schedules = read_backup_schedules()
+        if action == "delete":
+            sid = data.get("id")
+            schedules = [s for s in schedules if s.get("id") != sid]
+            write_backup_schedules(schedules)
+            return jsonify({"schedules": schedules})
+
+        interval = max(int(data.get("interval_minutes") or 60), 1)
+        sid = data.get("id") or f"schedule-{int(time.time())}"
+        existing = next((s for s in schedules if s.get("id") == sid), None)
+        sched = {
+            "id": sid,
+            "enabled": bool(data.get("enabled", True)),
+            "host": (data.get("host") or "").strip(),
+            "port": int(data.get("port") or 22),
+            "username": (data.get("username") or "").strip(),
+            "interval_minutes": interval,
+            "created_at": (existing or {}).get("created_at") or utc_now_iso(),
+            "updated_at": utc_now_iso(),
+            "next_run_epoch": time.time() + interval * 60,
+            "running": False,
+        }
+        sched["next_run_at"] = datetime.fromtimestamp(
+            sched["next_run_epoch"], timezone.utc
+        ).isoformat(timespec="seconds").replace("+00:00", "Z")
+        if not sched["host"] or not sched["username"]:
+            return jsonify({"error": "host, username, and interval are required for a schedule"}), 400
+        if not os.environ.get("BACKUP_SSH_PASSWORD"):
+            return jsonify({"error": "Set BACKUP_SSH_PASSWORD before saving scheduled backups"}), 400
+        schedules = [s for s in schedules if s.get("id") != sid]
+        schedules.append(sched)
+        write_backup_schedules(schedules)
+        return jsonify({"schedules": schedules})
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
 
 
 # ── Routing Zones ─────────────────────────────────────────────────────────────
@@ -2373,6 +3378,7 @@ def api_configlets(pod_id, blueprint_id):
             result.append({
                 "id":           entry_id,
                 "label":        cfg.get("display_name") or cfg.get("label") or "Unnamed",
+                "node_label":   entry.get("label") or "",
                 "condition":    condition,
                 "generator_count": len(generators),
                 "generators":   generators,
@@ -2381,17 +3387,93 @@ def api_configlets(pod_id, blueprint_id):
             })
 
         result.sort(key=lambda x: x["label"] or "")
-        return jsonify({"configlets": result, "total": len(result)})
+        by_label = {item["label"]: item for item in result}
+        property_sets = as_items(s.get(f"/blueprints/{blueprint_id}/property-sets"))
+        property_ids = {ps.get("id") for ps in property_sets}
+        property_labels = {ps.get("label") for ps in property_sets}
+        presets = []
+        for preset in PREDEFINED_CONFIGLETS:
+            applied = by_label.get(preset["label"])
+            ps_label = _configlet_property_label(blueprint_id, preset) if preset.get("property_set") else None
+            ps_imported = bool(ps_label and ps_label in property_labels)
+            presets.append({
+                "id": preset["id"],
+                "label": preset["label"],
+                "description": preset.get("description", ""),
+                "default_condition": preset.get("condition") or 'role in ["leaf"]',
+                "requires_property_set": bool(preset.get("property_set")),
+                "property_set_label": ps_label,
+                "property_set_imported": ps_imported,
+                "applied": bool(applied),
+                "configlet_id": applied.get("id") if applied else None,
+                "condition": applied.get("condition") if applied else "",
+                "sections": list({g.get("section") for g in preset["configlet"]["generators"] if g.get("section")}),
+                "config_styles": list({g.get("config_style") for g in preset["configlet"]["generators"] if g.get("config_style")}),
+            })
+        return jsonify({
+            "configlets": result,
+            "presets": presets,
+            "property_set_ids": sorted([p for p in property_ids if p]),
+            "total": len(result),
+        })
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+
+@app.route("/api/pods/<pod_id>/blueprints/<blueprint_id>/configlets/presets/apply", methods=["POST"])
+def api_apply_configlet_presets(pod_id, blueprint_id):
+    try:
+        body = request.get_json(force=True) or {}
+        preset_ids = body.get("preset_ids") or []
+        if isinstance(preset_ids, str):
+            preset_ids = [preset_ids]
+        preset_ids = [str(pid) for pid in preset_ids if str(pid or "").strip()]
+        if not preset_ids:
+            raise ValueError("Select at least one predefined configlet")
+
+        condition = (body.get("condition") or 'role in ["leaf"]').strip()
+        s = get_session(pod_id)
+        results = []
+        for preset_id in preset_ids:
+            results.append(apply_predefined_configlet(s, blueprint_id, preset_id, condition))
+        return jsonify({"results": results, "total": len(results)})
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+
+@app.route("/api/pods/<pod_id>/blueprints/<blueprint_id>/configlets/presets/remove", methods=["POST"])
+def api_remove_configlet_presets(pod_id, blueprint_id):
+    try:
+        body = request.get_json(force=True) or {}
+        preset_ids = body.get("preset_ids") or []
+        if isinstance(preset_ids, str):
+            preset_ids = [preset_ids]
+        preset_ids = [str(pid) for pid in preset_ids if str(pid or "").strip()]
+        if not preset_ids:
+            raise ValueError("Select at least one predefined configlet")
+
+        s = get_session(pod_id)
+        results = []
+        for preset_id in preset_ids:
+            results.append(remove_predefined_configlet(s, blueprint_id, preset_id))
+        return jsonify({"results": results, "total": len(results)})
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 
 
 # ─── Entry Point ──────────────────────────────────────────────────────────────
 if __name__ == "__main__":
+    from waitress import serve
+
     print(f"🚀  Apstra Lab Monitor — {len(PODS)} PODs configured")
     print(f"    Initialising sessions…")
     init_sessions()
+    threading.Thread(target=backup_scheduler_loop, daemon=True).start()
     connected = sum(1 for s in _sessions.values() if s.connected)
     print(f"    Connected: {connected}/{len(PODS)} PODs")
     print(f"    Dashboard → http://localhost:{FLASK_PORT}")
-    app.run(host="0.0.0.0", port=FLASK_PORT, debug=False)
+    serve(app, host="0.0.0.0", port=FLASK_PORT)

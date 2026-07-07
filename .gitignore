@@ -1,5 +1,8 @@
 # Real credentials — NEVER share/commit
 pods.yaml
+apstra_backup_schedules.json
+apstra_backups/
+audit.log*
 
 # Python virtual environment + caches
 .venv/
