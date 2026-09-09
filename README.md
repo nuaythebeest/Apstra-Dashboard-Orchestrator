@@ -55,6 +55,44 @@ PORT=8080 python3 app.py
 
 On startup the app eagerly logs into every POD in parallel (`init_sessions()`) and prints how many connected successfully before the Flask server starts serving.
 
+## Run with Docker
+
+No `pods.yaml` is required for the container: start with an empty inventory and
+add Apstra clusters from the UI. Docker Engine with the Compose plugin is the
+only prerequisite.
+
+```bash
+cp .env.example .env
+# Edit .env: replace APP_TOKEN with `openssl rand -hex 32` output.
+docker compose up --build -d
+docker compose logs -f dashboard
+```
+
+Open `http://localhost:8080`, then select **Add Apstra Cluster**. The Compose
+service runs as a non-root user, exposes only port 8080, and uses
+`APSTRA_VERIFY=true` by default. Set it to `false` only for a trusted lab that
+uses a self-signed Apstra certificate.
+
+The named volume `apstra_dashboard_data` retains UI-added clusters, the
+encryption keys needed to read them, System Settings/MicroSegmentation state,
+backup schedules, backups, and audit logs across container recreation. Do not
+run `docker compose down -v` unless intentionally deleting all of that local
+state. To stop the service while preserving data:
+
+```bash
+docker compose down
+```
+
+For an optional YAML bootstrap inventory, create `pods.yaml` from the example
+and start with the override below. Runtime UI cluster management remains the
+preferred path and does not require YAML.
+
+```bash
+cp pods.yaml.example pods.yaml
+# Edit pods.yaml with your bootstrap clusters.
+docker compose -f compose.yaml -f compose.bootstrap.yaml up --build -d
+```
+
 ## Add an Apstra Cluster from the UI
 
 Use **Add Apstra Cluster** in the header, then enter the Apstra URL, username,

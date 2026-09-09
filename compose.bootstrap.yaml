@@ -1,0 +1,7 @@
+# Optional bootstrap inventory. Keep pods.yaml local: it is never baked into
+# the image and remains ignored by Git.
+services:
+  dashboard:
+    volumes:
+      - apstra_dashboard_data:/data
+      - ./pods.yaml:/data/pods.yaml:ro

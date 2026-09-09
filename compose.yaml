@@ -1,0 +1,16 @@
+services:
+  dashboard:
+    build:
+      context: .
+    image: apstra-dashboard-orchestrator:local
+    ports:
+      - "${DASHBOARD_PORT:-8080}:8080"
+    environment:
+      APP_TOKEN: ${APP_TOKEN:?Create .env from .env.example and set APP_TOKEN}
+      APSTRA_VERIFY: ${APSTRA_VERIFY:-true}
+    volumes:
+      - apstra_dashboard_data:/data
+    restart: unless-stopped
+
+volumes:
+  apstra_dashboard_data:

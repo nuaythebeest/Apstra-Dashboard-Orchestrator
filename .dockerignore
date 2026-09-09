@@ -1,0 +1,17 @@
+.git/
+.venv/
+.pytest_cache/
+__pycache__/
+*.py[cod]
+.DS_Store
+.env
+.app_token
+pods.yaml
+.pod_registry/
+.system_settings/
+apstra_backups/
+apstra_backup_schedules.json
+audit.log*
+test-results/
+tests/
+HANDOFF.md

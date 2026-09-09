@@ -1,13 +1,17 @@
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 import requests
 import yaml
 
 
 def load_pods(pods_config):
-    with open(pods_config) as f:
-        cfg = yaml.safe_load(f)
+    path = Path(pods_config)
+    if not path.exists():
+        return []
+    with path.open() as f:
+        cfg = yaml.safe_load(f) or {}
     return cfg.get("pods", [])
 
 
