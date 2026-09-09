@@ -94,7 +94,7 @@ def test_security_hooks_keep_get_open_and_protect_writes():
     assert logger.rows[-1]["payload"]["values"]["password"] == "********"
 
 
-def test_security_hooks_report_missing_app_token_as_setup_error():
+def test_security_hooks_allow_optional_app_token_for_single_user_lab():
     logger = ListLogger()
     app = Flask(__name__)
     register_security_hooks(app, "", logger)
@@ -105,9 +105,9 @@ def test_security_hooks_report_missing_app_token_as_setup_error():
 
     response = app.test_client().post("/write", json={})
 
-    assert response.status_code == 503
-    assert response.get_json()["error"] == "APP_TOKEN is required for write operations"
-    assert logger.rows[-1]["status"] == 503
+    assert response.status_code == 200
+    assert response.get_json()["ok"] is True
+    assert logger.rows[-1]["status"] == 200
 
 
 def test_backup_schedules_strip_password_on_load_and_save(tmp_path):

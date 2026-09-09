@@ -6,6 +6,7 @@ import urllib3
 
 FLASK_PORT = int(os.environ.get("PORT", 8080))
 PODS_CONFIG = os.environ.get("PODS_CONFIG", "pods.yaml")
+POD_REGISTRY_DIR = Path(os.environ.get("POD_REGISTRY_DIR", ".pod_registry")).resolve()
 MAX_WORKERS = 8
 BACKUP_DIR = Path(os.environ.get("APSTRA_BACKUP_DIR", "apstra_backups")).resolve()
 SCHEDULE_FILE = Path(os.environ.get("APSTRA_BACKUP_SCHEDULE_FILE", "apstra_backup_schedules.json")).resolve()

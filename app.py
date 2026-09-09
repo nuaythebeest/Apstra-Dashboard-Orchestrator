@@ -13,13 +13,14 @@ import time
 import threading
 import re
 import copy
+import json
 from datetime import datetime, timezone
 from urllib.parse import quote
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from flask import Flask, render_template, jsonify, request
 
-from apstra_client import ApstraSessionPool, as_items, load_pods, safe_get
+from apstra_client import ApstraSession, ApstraSessionPool, as_items, load_pods, safe_get
 from audit import setup_audit_logger
 from config import (
     APP_TOKEN,
@@ -29,10 +30,15 @@ from config import (
     FLASK_PORT,
     MAX_WORKERS,
     PODS_CONFIG,
+    POD_REGISTRY_DIR,
     SCHEDULE_FILE,
 )
 from security import register_security_hooks
 from services import backup as backup_service
+from services.system_settings import canonical as canonical_configlet
+from services.system_settings import register as register_system_settings, redact_config
+from services.microsegmentation import register as register_microsegmentation
+from services.pod_registry import PodRegistry, PodRegistryError
 
 
 app = Flask(__name__)
@@ -40,11 +46,24 @@ audit_logger = setup_audit_logger(AUDIT_LOG_FILE)
 register_security_hooks(app, APP_TOKEN, audit_logger)
 
 # ─── Load POD configuration / Apstra session pool ─────────────────────────────
+# YAML is a read-only bootstrap source. Runtime clusters live in an encrypted
+# registry so UI-provided credentials never modify pods.yaml.
+pod_registry = PodRegistry(POD_REGISTRY_DIR)
 PODS = load_pods(PODS_CONFIG)
+for runtime_pod in pod_registry.pods():
+    if not any(
+        pod.get("id") == runtime_pod["id"]
+        or str(pod.get("host", "")).rstrip("/").removesuffix("/api") == runtime_pod["host"]
+        for pod in PODS
+    ):
+        PODS.append(runtime_pod)
+pod_lock = threading.RLock()
 session_pool = ApstraSessionPool(PODS, MAX_WORKERS, verify=APSTRA_VERIFY)
 get_session = session_pool.get_session
 init_sessions = session_pool.init_sessions
 _sessions = session_pool.sessions
+settings_store = register_system_settings(app, get_session, os.environ.get("SYSTEM_SETTINGS_DIR", ".system_settings"))
+microseg_store = register_microsegmentation(app, get_session, os.environ.get("SYSTEM_SETTINGS_DIR", ".system_settings"))
 
 
 # ─── Apstra DB Backup / Restore over SSH ─────────────────────────────────────
@@ -99,6 +118,14 @@ def split_list(value):
 
 def read_blueprint_diff_status(session, blueprint_id):
     return session.get(f"/blueprints/{blueprint_id}/diff-status")
+
+
+def clean_blueprint_validation(session, blueprint_id):
+    # Validation's document version is NOT the graph staging_version.
+    errors = session.get(f"/blueprints/{blueprint_id}/errors")
+    meta = session.get(f"/blueprints/{blueprint_id}/meta/errors")
+    return (errors.get("errors_count") == 0 and errors.get("warnings_count") == 0
+            and meta.get("version") is not None and errors.get("version") == meta["version"])
 
 
 def assign_resource_group(session, blueprint_id, resource_type, group_name, pool_ids):
@@ -474,153 +501,64 @@ PREDEFINED_CONFIGLETS = [
 PREDEFINED_CONFIGLETS_BY_ID = {p["id"]: p for p in PREDEFINED_CONFIGLETS}
 
 
-def _configlet_property_label(blueprint_id, preset):
-    ps = preset.get("property_set") or {}
-    if ps.get("label_template"):
-        return ps["label_template"].format(blueprint_id=blueprint_id)
-    return f"ALM {ps.get('label') or preset['label']} - {blueprint_id}"
-
-
-def _find_by_label(items, label):
-    for item in items or []:
-        if (item.get("label") or item.get("display_name")) == label:
-            return item
-    return None
-
-
-def ensure_blueprint_property_set(session, blueprint_id, preset):
-    ps = preset.get("property_set")
-    if not ps:
-        return None
-
-    label = _configlet_property_label(blueprint_id, preset)
-    values = copy.deepcopy(ps.get("values") or {})
-    keys = list(values.keys())
-
-    global_sets = as_items(session.get("/property-sets"))
-    existing = _find_by_label(global_sets, label)
-    if existing:
-        ps_id = existing.get("id")
-        session.put(f"/property-sets/{ps_id}", {"label": label, "values": values})
-    else:
-        created = session.post("/property-sets", {"label": label, "values": values})
-        ps_id = created.get("id")
-    if not ps_id:
-        raise ValueError(f"Could not create property set for {preset['label']}")
-
-    imported_sets = as_items(session.get(f"/blueprints/{blueprint_id}/property-sets"))
-    if any(item.get("id") == ps_id for item in imported_sets):
-        session.put(f"/blueprints/{blueprint_id}/property-sets/{ps_id}", {"keys": keys})
-        action = "reimported"
-    else:
-        session.post(f"/blueprints/{blueprint_id}/property-sets", {"id": ps_id, "keys": keys})
-        action = "imported"
-    return {"id": ps_id, "label": label, "keys": keys, "action": action}
-
-
-def configlet_payload_from_preset(preset, condition=None):
-    return {
-        "condition": condition or preset.get("condition") or 'role in ["leaf"]',
-        "label": preset["label"],
-        "configlet": copy.deepcopy(preset["configlet"]),
-    }
-
-
-def preview_configlet(session, blueprint_id, configlet_id):
-    try:
-        preview = session.get(f"/blueprints/{blueprint_id}/configlet-previews/{configlet_id}")
-        rendered = (preview.get("rendered_configlet") or {}).get("junos") or []
-        missing = []
-        errors = []
-        config_chars = 0
-        for item in rendered:
-            config_chars += len(item.get("config") or "")
-            missing.extend(item.get("missing_variables") or [])
-            missing.extend(item.get("negation_missing_variables") or [])
-            err = item.get("errors") or {}
-            if err:
-                errors.append(err)
-        return {
-            "ok": not missing and not errors,
-            "missing_variables": sorted({str(v) for v in missing}),
-            "errors": errors,
-            "application_scope": preview.get("application_scope") or {},
-            "rendered_items": len(rendered),
-            "config_chars": config_chars,
-        }
-    except Exception as e:
-        return {"ok": False, "error": str(e)}
-
-
-def blueprint_configlet_map(session, blueprint_id):
-    items = as_items(session.get(f"/blueprints/{blueprint_id}/configlets"))
+def catalog_configlet_map(session):
+    """Design > Configlets (global catalog), keyed by display_name."""
+    items = as_items(session.get("/design/configlets"))
     out = {}
     for item in items:
-        label = item.get("label") or (item.get("configlet") or {}).get("display_name")
-        if label:
-            out[label] = item
+        name = item.get("display_name")
+        if name:
+            out[name] = item
     return out
 
 
-def apply_predefined_configlet(session, blueprint_id, preset_id, condition=None):
+def configlet_catalog_payload_from_preset(preset):
+    payload = copy.deepcopy(preset["configlet"])
+    payload.setdefault("ref_archs", ["two_stage_l3clos"])
+    return payload
+
+
+def sync_predefined_configlet_to_catalog(session, preset_id):
+    """Create/update this preset in the global Design configlet catalog only.
+    Does NOT touch any blueprint — assigning it to a blueprint is a manual
+    step the user does afterward in Apstra."""
     preset = PREDEFINED_CONFIGLETS_BY_ID.get(preset_id)
     if not preset:
         raise ValueError(f"Unknown configlet preset: {preset_id}")
-    property_set = ensure_blueprint_property_set(session, blueprint_id, preset)
-    payload = configlet_payload_from_preset(preset, condition)
-    existing = blueprint_configlet_map(session, blueprint_id).get(preset["label"])
+    payload = configlet_catalog_payload_from_preset(preset)
+    existing = catalog_configlet_map(session).get(preset["configlet"]["display_name"])
     if existing:
-        configlet_id = existing.get("id")
-        session.put(f"/blueprints/{blueprint_id}/configlets/{configlet_id}", payload)
+        catalog_id = existing.get("id")
+        session.put(f"/design/configlets/{catalog_id}", payload)
         action = "updated"
     else:
-        created = session.post(f"/blueprints/{blueprint_id}/configlets", payload)
-        configlet_id = created.get("id")
+        created = session.post("/design/configlets", payload)
+        catalog_id = created.get("id")
         action = "created"
-    time.sleep(0.3)
     return {
         "preset_id": preset_id,
         "label": preset["label"],
-        "configlet_id": configlet_id,
+        "catalog_id": catalog_id,
         "action": action,
-        "property_set": property_set,
-        "preview": preview_configlet(session, blueprint_id, configlet_id) if configlet_id else None,
     }
 
 
-def remove_predefined_configlet(session, blueprint_id, preset_id):
+def remove_predefined_configlet_from_catalog(session, preset_id):
     preset = PREDEFINED_CONFIGLETS_BY_ID.get(preset_id)
     if not preset:
         raise ValueError(f"Unknown configlet preset: {preset_id}")
-    existing = blueprint_configlet_map(session, blueprint_id).get(preset["label"])
+    existing = catalog_configlet_map(session).get(preset["configlet"]["display_name"])
     removed = False
-    configlet_id = None
+    catalog_id = None
     if existing:
-        configlet_id = existing.get("id")
-        session._write("DELETE", f"/blueprints/{blueprint_id}/configlets/{configlet_id}", None)
+        catalog_id = existing.get("id")
+        session._write("DELETE", f"/design/configlets/{catalog_id}", None)
         removed = True
-
-    property_removed = False
-    global_property_removed = False
-    if preset.get("property_set"):
-        label = _configlet_property_label(blueprint_id, preset)
-        imported_sets = as_items(session.get(f"/blueprints/{blueprint_id}/property-sets"))
-        imported = _find_by_label(imported_sets, label)
-        if imported and imported.get("id"):
-            session._write("DELETE", f"/blueprints/{blueprint_id}/property-sets/{imported['id']}", None)
-            property_removed = True
-        global_sets = as_items(session.get("/property-sets"))
-        global_ps = _find_by_label(global_sets, label)
-        if global_ps and global_ps.get("id"):
-            session._write("DELETE", f"/property-sets/{global_ps['id']}", None)
-            global_property_removed = True
     return {
         "preset_id": preset_id,
         "label": preset["label"],
-        "configlet_id": configlet_id,
+        "catalog_id": catalog_id,
         "removed": removed,
-        "property_set_removed": property_removed,
-        "global_property_set_removed": global_property_removed,
     }
 
 
@@ -870,6 +808,7 @@ def fetch_pod_summary(pod: dict) -> dict:
     pod_id = pod["id"]
     result = {
         "id": pod_id, "name": pod["name"], "host": pod["host"],
+        "source": pod.get("source") or "bootstrap",
         "connected": False, "error": None, "blueprints": [],
         "total_anomalies": 0, "total_critical": 0,
         "total_devices": 0, "total_blueprints": 0,
@@ -939,28 +878,76 @@ def fetch_pod_summary(pod: dict) -> dict:
 
 @app.route("/")
 def index():
-    return render_template("index.html", pods=PODS)
+    with pod_lock:
+        return render_template("index.html", pods=list(PODS))
 
 
-@app.route("/api/pods")
+def pod_host_exists(host):
+    candidate = str(host or "").rstrip("/").removesuffix("/api")
+    return any(
+        str(pod.get("host", "")).rstrip("/").removesuffix("/api") == candidate
+        for pod in PODS
+    )
+
+
+@app.route("/api/pods", methods=["GET", "POST"])
 def api_pods():
-    results = [None] * len(PODS)
+    if request.method == "POST":
+        try:
+            candidate = pod_registry.prepare(request.get_json(force=True))
+            with pod_lock:
+                if pod_host_exists(candidate["host"]):
+                    return jsonify(error="This Apstra URL is already registered"), 409
+            # Authentication and one read-only discovery call must succeed before
+            # storing any user-supplied credential or changing runtime state.
+            session = ApstraSession(candidate, verify=APSTRA_VERIFY)
+            if not session.connected:
+                return jsonify(error="Unable to authenticate to Apstra. Check URL, username, password, and TLS settings."), 422
+            session.get("/blueprints")
+            with pod_lock:
+                if pod_host_exists(candidate["host"]):
+                    return jsonify(error="This Apstra URL is already registered"), 409
+                pod_registry.persist(candidate)
+                session_pool.add_authenticated_session(candidate, session)
+            return jsonify(pod=pod_registry.public(candidate), state="connected"), 201
+        except PodRegistryError as error:
+            return jsonify(error=str(error)), 400
+        except Exception:
+            return jsonify(error="Unable to authenticate to Apstra. Check URL, username, password, and TLS settings."), 422
+
+    with pod_lock:
+        pods = list(PODS)
+    results = [None] * len(pods)
     with ThreadPoolExecutor(max_workers=MAX_WORKERS) as ex:
-        future_map = {ex.submit(fetch_pod_summary, pod): i for i, pod in enumerate(PODS)}
+        future_map = {ex.submit(fetch_pod_summary, pod): i for i, pod in enumerate(pods)}
         for future in as_completed(future_map):
             idx = future_map[future]
             try:
                 results[idx] = future.result()
             except Exception as e:
                 results[idx] = {
-                    "id": PODS[idx]["id"], "name": PODS[idx]["name"],
-                    "host": PODS[idx]["host"], "connected": False,
+                    "id": pods[idx]["id"], "name": pods[idx]["name"],
+                    "host": pods[idx]["host"], "connected": False,
+                    "source": pods[idx].get("source") or "bootstrap",
                     "error": str(e), "blueprints": [],
                     "overall_status": "error",
                     "total_anomalies": 0, "total_critical": 0,
                     "total_devices": 0, "total_blueprints": 0,
                 }
     return jsonify({"pods": results, "timestamp": time.time()})
+
+
+@app.delete("/api/pods/<pod_id>")
+def api_delete_runtime_pod(pod_id):
+    """Remove only a UI-managed credential record; Apstra is never modified."""
+    with pod_lock:
+        runtime_pod = pod_registry.get(pod_id)
+        if not runtime_pod:
+            return jsonify(error="Only clusters added from this UI can be removed"), 404
+        if not pod_registry.remove(pod_id):
+            return jsonify(error="Cluster was already removed"), 404
+        session_pool.remove_session(pod_id)
+    return jsonify(deleted=pod_registry.public(runtime_pod))
 
 
 @app.route("/api/db-backups")
@@ -2504,7 +2491,7 @@ def api_add_port_create(pod_id, blueprint_id):
 def api_blueprint_diff(pod_id, blueprint_id):
     try:
         s = get_session(pod_id)
-        return jsonify(s.get(f"/blueprints/{blueprint_id}/diff"))
+        return jsonify(redact_config(s.get(f"/blueprints/{blueprint_id}/diff")))
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 
@@ -2521,13 +2508,46 @@ def api_blueprint_diff_status(pod_id, blueprint_id):
 @app.route("/api/pods/<pod_id>/blueprints/<blueprint_id>/commit", methods=["PUT"])
 def api_blueprint_commit(pod_id, blueprint_id):
     try:
+        with settings_store.lock:
+            intent = settings_store.load(json.dumps([pod_id, blueprint_id]))
+            if intent.get("last_error"):
+                return jsonify(error="System Settings Apply is incomplete. Preview and reconcile before Commit."), 409
+        with microseg_store.lock:
+            microseg_intent = microseg_store.load("microseg:" + json.dumps([pod_id, blueprint_id]))
+            if microseg_intent.get("last_error"):
+                return jsonify(error="MicroSegmentation Apply is incomplete. Refresh, Preview, and Retry before Commit."), 409
         s = get_session(pod_id)
+        managed = microseg_intent.get("managed") or {}
+        if managed:
+            actual = {item.get("label"): canonical_configlet(item) for item in
+                      s.get(f"/blueprints/{blueprint_id}/configlets").get("items", [])}
+            drift = [entry.get("label") for entry in managed.values()
+                     if entry.get("payload") and actual.get(entry.get("label")) != entry["payload"]]
+            if drift:
+                return jsonify(error="MicroSegmentation drift detected. Refresh and reconcile before Commit."), 409
         data = request.get_json(silent=True) or {}
         status = read_blueprint_diff_status(s, blueprint_id)
         # diff-status returns staging_version (verified vs Apstra 6.1.1 OpenAPI).
         version = status.get("staging_version")
         if version is None:
             raise ValueError(f"Could not find staging_version in diff-status: {status}")
+        digest = s.get(f"/blueprints/{blueprint_id}/diff").get("digest")
+        if not isinstance(digest, dict) or not any(
+                (digest.get(kind) or {}).get(change, 0)
+                for kind in ("node", "relationship") for change in ("added", "changed", "removed")):
+            return jsonify(error="There are no logical staged changes to commit."), 409
+        if status.get("status") != "completed" or not clean_blueprint_validation(s, blueprint_id):
+            return jsonify(error="Blueprint validation is not clean/current. Review errors and warnings first."), 409
+        checked = s.get(f"/blueprints/{blueprint_id}/commit-check-result")
+        summary = checked.get("blueprint") or {}
+        systems = checked.get("systems") or {}
+        if (summary.get("state") != "success" or summary.get("validity") != "fresh"
+                or summary.get("blueprint_version") != version or not systems
+                or any(v.get("state") != "success" or v.get("validity") != "fresh"
+                       or v.get("blueprint_version") != version for v in systems.values())):
+            return jsonify(error="Run commit-check and wait for fresh successful results on every device before Commit."), 409
+        if read_blueprint_diff_status(s, blueprint_id).get("staging_version") != version:
+            return jsonify(error="Blueprint changed during validation. Review and check again."), 409
         body = {
             "version": version,
             "description": data.get("description") or "Apstra Lab Monitor commit",
@@ -2535,7 +2555,35 @@ def api_blueprint_commit(pod_id, blueprint_id):
         deployed = s.put(f"/blueprints/{blueprint_id}/deploy", body)
         return jsonify({"deployed": deployed, "payload": body})
     except Exception as e:
-        return jsonify({"error": str(e)}), 500
+        return jsonify({"error": redact_config(str(e))}), 500
+
+
+@app.route("/api/pods/<pod_id>/blueprints/<blueprint_id>/review")
+def api_blueprint_review(pod_id, blueprint_id):
+    try:
+        s = get_session(pod_id)
+        base = f"/blueprints/{blueprint_id}"
+        return jsonify(redact_config({"status": s.get(base + "/diff-status"),
+            "validation": s.get(base + "/errors"), "diff": s.get(base + "/diff")}))
+    except Exception:
+        return jsonify(error="Unable to read blueprint review. Refresh and retry."), 502
+
+
+@app.route("/api/pods/<pod_id>/blueprints/<blueprint_id>/commit-check", methods=["GET", "POST"])
+def api_blueprint_commit_check(pod_id, blueprint_id):
+    try:
+        s = get_session(pod_id)
+        base = f"/blueprints/{blueprint_id}"
+        if request.method == "POST":
+            status = s.get(base + "/diff-status")
+            version = status.get("staging_version")
+            if status.get("status") != "completed" or version is None or not clean_blueprint_validation(s, blueprint_id):
+                return jsonify(error="Resolve blueprint validation errors/warnings before commit-check."), 409
+            s.post(base + "/commit-check", {})
+            return jsonify(state="pending", version=version), 202
+        return jsonify(redact_config(s.get(base + "/commit-check-result")))
+    except Exception:
+        return jsonify(error="Commit-check unavailable or rejected. No deployment was requested."), 502
 
 
 @app.route("/api/pods/<pod_id>/blueprints/<blueprint_id>/revert", methods=["POST"])
@@ -2545,6 +2593,17 @@ def api_blueprint_revert(pod_id, blueprint_id):
     try:
         s = get_session(pod_id)
         reverted = s.post(f"/blueprints/{blueprint_id}/revert", {})
+        with settings_store.lock:
+            scope = json.dumps([pod_id, blueprint_id])
+            intent = settings_store.load(scope)
+            intent.pop("last_error", None)
+            settings_store.save(scope, intent)
+        with microseg_store.lock:
+            scope = "microseg:" + json.dumps([pod_id, blueprint_id])
+            intent = microseg_store.load(scope)
+            if "draft" in intent:
+                intent.pop("last_error", None)
+                microseg_store.save(scope, intent)
         return jsonify({"reverted": reverted or {"status": "ok"}})
     except Exception as e:
         return jsonify({"error": str(e)}), 500
@@ -2878,14 +2937,17 @@ def api_configlets(pod_id, blueprint_id):
                 generators.append({
                     "config_style":           gen.get("config_style", ""),
                     "section":                gen.get("section", ""),
-                    "template_text":          gen.get("template_text", ""),
-                    "negation_template_text": gen.get("negation_template_text", ""),
+                    "template_text":          redact_config(gen.get("template_text", "")),
+                    "negation_template_text": redact_config(gen.get("negation_template_text", "")),
                 })
 
             result.append({
                 "id":           entry_id,
                 "label":        cfg.get("display_name") or cfg.get("label") or "Unnamed",
                 "node_label":   entry.get("label") or "",
+                "source":       ("MicroSegmentation" if (entry.get("label") or "").startswith("alm-mseg-")
+                                  else "System Settings" if (entry.get("label") or "").startswith("alm-")
+                                  else "Apstra / Custom"),
                 "condition":    condition,
                 "generator_count": len(generators),
                 "generators":   generators,
@@ -2894,33 +2956,23 @@ def api_configlets(pod_id, blueprint_id):
             })
 
         result.sort(key=lambda x: x["label"] or "")
-        by_label = {item["label"]: item for item in result}
-        property_sets = as_items(s.get(f"/blueprints/{blueprint_id}/property-sets"))
-        property_ids = {ps.get("id") for ps in property_sets}
-        property_labels = {ps.get("label") for ps in property_sets}
+        catalog_map = catalog_configlet_map(s)
         presets = []
         for preset in PREDEFINED_CONFIGLETS:
-            applied = by_label.get(preset["label"])
-            ps_label = _configlet_property_label(blueprint_id, preset) if preset.get("property_set") else None
-            ps_imported = bool(ps_label and ps_label in property_labels)
+            synced = catalog_map.get(preset["configlet"]["display_name"])
             presets.append({
                 "id": preset["id"],
                 "label": preset["label"],
                 "description": preset.get("description", ""),
-                "default_condition": preset.get("condition") or 'role in ["leaf"]',
                 "requires_property_set": bool(preset.get("property_set")),
-                "property_set_label": ps_label,
-                "property_set_imported": ps_imported,
-                "applied": bool(applied),
-                "configlet_id": applied.get("id") if applied else None,
-                "condition": applied.get("condition") if applied else "",
+                "synced": bool(synced),
+                "catalog_id": synced.get("id") if synced else None,
                 "sections": list({g.get("section") for g in preset["configlet"]["generators"] if g.get("section")}),
                 "config_styles": list({g.get("config_style") for g in preset["configlet"]["generators"] if g.get("config_style")}),
             })
         return jsonify({
             "configlets": result,
             "presets": presets,
-            "property_set_ids": sorted([p for p in property_ids if p]),
             "total": len(result),
         })
     except Exception as e:
@@ -2928,7 +2980,12 @@ def api_configlets(pod_id, blueprint_id):
 
 
 @app.route("/api/pods/<pod_id>/blueprints/<blueprint_id>/configlets/presets/apply", methods=["POST"])
-def api_apply_configlet_presets(pod_id, blueprint_id):
+@app.route("/api/pods/<pod_id>/configlet-presets/apply", methods=["POST"])
+def api_apply_configlet_presets(pod_id, blueprint_id=None):
+    """Sync selected presets into the global Design > Configlets catalog.
+    blueprint_id is accepted for URL/UI continuity only — catalog sync is
+    pod-wide, not blueprint-scoped. Assigning a synced configlet to a
+    blueprint is a manual step done afterward in Apstra."""
     try:
         body = request.get_json(force=True) or {}
         preset_ids = body.get("preset_ids") or []
@@ -2938,11 +2995,10 @@ def api_apply_configlet_presets(pod_id, blueprint_id):
         if not preset_ids:
             raise ValueError("Select at least one predefined configlet")
 
-        condition = (body.get("condition") or 'role in ["leaf"]').strip()
         s = get_session(pod_id)
         results = []
         for preset_id in preset_ids:
-            results.append(apply_predefined_configlet(s, blueprint_id, preset_id, condition))
+            results.append(sync_predefined_configlet_to_catalog(s, preset_id))
         return jsonify({"results": results, "total": len(results)})
     except ValueError as e:
         return jsonify({"error": str(e)}), 400
@@ -2951,7 +3007,9 @@ def api_apply_configlet_presets(pod_id, blueprint_id):
 
 
 @app.route("/api/pods/<pod_id>/blueprints/<blueprint_id>/configlets/presets/remove", methods=["POST"])
-def api_remove_configlet_presets(pod_id, blueprint_id):
+@app.route("/api/pods/<pod_id>/configlet-presets/remove", methods=["POST"])
+def api_remove_configlet_presets(pod_id, blueprint_id=None):
+    """Remove selected presets from the global Design > Configlets catalog."""
     try:
         body = request.get_json(force=True) or {}
         preset_ids = body.get("preset_ids") or []
@@ -2964,12 +3022,23 @@ def api_remove_configlet_presets(pod_id, blueprint_id):
         s = get_session(pod_id)
         results = []
         for preset_id in preset_ids:
-            results.append(remove_predefined_configlet(s, blueprint_id, preset_id))
+            results.append(remove_predefined_configlet_from_catalog(s, preset_id))
         return jsonify({"results": results, "total": len(results)})
     except ValueError as e:
         return jsonify({"error": str(e)}), 400
     except Exception as e:
         return jsonify({"error": str(e)}), 500
+
+
+@app.route("/api/pods/<pod_id>/configlet-presets")
+def api_pod_configlet_presets(pod_id):
+    try:
+        catalog = catalog_configlet_map(get_session(pod_id))
+        return jsonify(presets=[{"id": p["id"], "label": p["label"], "description": p.get("description", ""),
+            "synced": p["configlet"]["display_name"] in catalog, "requires_property_set": bool(p.get("property_set")),
+            "sections": sorted({g["section"] for g in p["configlet"]["generators"]})} for p in PREDEFINED_CONFIGLETS])
+    except Exception:
+        return jsonify(error="Unable to read POD Configlet catalog"), 502
 
 
 # ─── Entry Point ──────────────────────────────────────────────────────────────

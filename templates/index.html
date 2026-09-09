@@ -224,6 +224,7 @@
     ::-webkit-scrollbar-thumb { background:var(--border); border-radius:3px; }
     ::-webkit-scrollbar-thumb:hover { background:var(--blue2); }
   </style>
+  <link rel="stylesheet" href="{{ url_for('static', filename='workspace.css') }}"/>
 </head>
 <body>
 
@@ -385,18 +386,15 @@
           <div class="mpane" id="pane-cfg">
             <div style="font-size:.72rem;color:var(--muted);padding:.4rem 1rem;background:var(--surface);border-bottom:1px solid var(--border)">
               <i class="fas fa-info-circle me-1"></i>
-              Tick predefined Configlets, set the Apstra condition, then apply them into this blueprint. Variable-backed presets auto-create and import their companion Property Set.
+              Tick predefined Configlets, then sync them into the global Design &gt; Configlets catalog. Nothing is staged into this blueprint — assign the condition and (for variable-backed presets) the companion Property Set yourself in Apstra afterward.
             </div>
             <div class="actionbar" style="align-items:center;gap:.5rem;flex-wrap:wrap">
-              <span style="font-size:.72rem;color:var(--muted)">Condition</span>
-              <input id="cfgPresetCondition" value='role in ["leaf"]'
-                     style="min-width:280px;flex:1;max-width:520px;border:1px solid var(--border);border-radius:4px;padding:3px 8px;font-size:.72rem;color:var(--text);background:#fff">
-              <button class="btn-xs" onclick="applyConfigletPresets()"><i class="fas fa-check me-1"></i>Apply Selected</button>
-              <button class="btn-xs" style="color:var(--red)" onclick="removeConfigletPresets()"><i class="fas fa-trash me-1"></i>Remove Selected</button>
+              <button class="btn-xs" onclick="syncConfigletPresets()"><i class="fas fa-cloud-upload-alt me-1"></i>Sync to Catalog</button>
+              <button class="btn-xs" style="color:var(--red)" onclick="removeConfigletPresetsFromCatalog()"><i class="fas fa-trash me-1"></i>Remove from Catalog</button>
               <span id="cfgPresetSummary" style="font-size:.72rem;color:var(--muted)"></span>
             </div>
             <table class="dtable">
-              <thead><tr><th style="width:42px"><input type="checkbox" onchange="toggleAllCfgPresets(this.checked)"></th><th>Predefined Configlet</th><th>Status</th><th>Property Set</th><th>Sections</th></tr></thead>
+              <thead><tr><th style="width:42px"><input type="checkbox" onchange="toggleAllCfgPresets(this.checked)"></th><th>Predefined Configlet</th><th>Catalog Status</th><th>Needs Property Set</th><th>Sections</th></tr></thead>
               <tbody id="tbody-cfg-presets"><tr><td colspan="5" class="loading-msg"><span class="spin"></span>Loading…</td></tr></tbody>
             </table>
             <div id="cfgPresetResults" style="padding:.45rem 1rem;border-bottom:1px solid var(--border);display:none"></div>
@@ -753,6 +751,53 @@
 
 <div class="toast-container position-fixed bottom-0 end-0 p-3" id="toastBox"></div>
 
+<!-- ── Runtime Apstra Cluster Modal ──────────────────────────────────────── -->
+<div class="modal fade" id="clusterModal" tabindex="-1" aria-labelledby="clusterModalTitle" aria-hidden="true">
+  <div class="modal-dialog modal-dialog-centered" style="max-width:560px">
+    <form class="modal-content" id="clusterForm" onsubmit="addApstraCluster(event)">
+      <div class="modal-header">
+        <div>
+          <div class="modal-title" id="clusterModalTitle"><i class="fas fa-server me-1"></i>Add Apstra Cluster</div>
+          <div class="modal-subtitle">Connect and discover Blueprints before this cluster is saved.</div>
+        </div>
+        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+      </div>
+      <div class="modal-body">
+        <div class="ui-alert" style="margin-bottom:14px">Credentials are encrypted on this server and never written to <code>pods.yaml</code> or returned by the API. Adding a cluster only authenticates and reads its Blueprint list; it does not change Apstra.</div>
+        <div class="mb-2">
+          <label class="form-label" for="clusterName">Display name <span style="color:var(--muted)">(optional)</span></label>
+          <input class="form-control form-control-sm" id="clusterName" maxlength="80" placeholder="DC Cloud Lab">
+        </div>
+        <div class="mb-2">
+          <label class="form-label" for="clusterUrl">Apstra URL</label>
+          <input class="form-control form-control-sm" id="clusterUrl" required inputmode="url" autocomplete="url" placeholder="https://apstra.example.com or https://apstra.example.com/api">
+        </div>
+        <div class="mb-2">
+          <label class="form-label" for="clusterUsername">Username</label>
+          <input class="form-control form-control-sm" id="clusterUsername" required autocomplete="username" maxlength="255" placeholder="admin">
+        </div>
+        <div>
+          <label class="form-label" for="clusterPassword">Password</label>
+          <input class="form-control form-control-sm" id="clusterPassword" type="password" required autocomplete="current-password" maxlength="1024">
+        </div>
+        <div id="clusterError" class="mt-3" role="alert" style="display:none;color:var(--red);font-size:.8rem"></div>
+        <div style="margin-top:20px;padding-top:16px;border-top:1px solid var(--border)">
+          <div style="display:flex;justify-content:space-between;align-items:baseline;gap:12px">
+            <strong style="font-size:.86rem">Saved runtime clusters</strong>
+            <span style="font-size:.72rem;color:var(--muted)">Persisted after restart</span>
+          </div>
+          <div id="runtimeClusterList" style="margin-top:8px"></div>
+          <div style="font-size:.72rem;color:var(--muted);margin-top:8px">Only clusters added here can be removed. Bootstrap entries from <code>pods.yaml</code> remain read-only.</div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn-xs" data-bs-dismiss="modal">Cancel</button>
+        <button type="submit" class="btn-xs btn-primary-ui" id="clusterSubmit"><i class="fas fa-plug me-1"></i>Connect and Add</button>
+      </div>
+    </form>
+  </div>
+</div>
+
 <script src="https://cdnjs.cloudflare.com/ajax/libs/bootstrap/5.3.3/js/bootstrap.bundle.min.js" integrity="sha384-YvpcrYf0tY3lHB60NNkmXc5s9fDVZLESaAA55NDzOxhy9GkcIdslK1eN7N6jIeHz" crossorigin="anonymous"></script>
 <script>
 // ── State ──────────────────────────────────────────────────────────────────────
@@ -770,10 +815,12 @@ let currentIpPools = [];
 let currentVNBindTargets = [];
 let rzFormModal, vnFormModal;
 let dbBackupModal;
+let clusterModal;
 let editingRZ = null;
 let editingVN = null;
 const actionObjects = new Map();
 let actionObjectSeq = 0;
+let contextEpoch = 0;
 
 function storeActionObject(prefix, value) {
   const key = `${prefix}-${++actionObjectSeq}`;
@@ -782,12 +829,13 @@ function storeActionObject(prefix, value) {
 }
 
 document.addEventListener('DOMContentLoaded', () => {
-  modal = new bootstrap.Modal(document.getElementById('detailModal'));
+  modal = {show() {}, hide() { workspace.navigate('overview'); }};
   rzFormModal = new bootstrap.Modal(document.getElementById('rzFormModal'));
   vnFormModal = new bootstrap.Modal(document.getElementById('vnFormModal'));
   dbBackupModal = new bootstrap.Modal(document.getElementById('dbBackupModal'));
-  document.getElementById('detailModal').addEventListener('hidden.bs.modal', resetModal);
+  clusterModal = new bootstrap.Modal(document.getElementById('clusterModal'));
   document.body.addEventListener('click', handleDataActionClick);
+  workspace.init();
   refreshAll();
 });
 
@@ -817,6 +865,7 @@ function handleDataActionClick(ev) {
     return;
   }
   if (action === 'delete-db-schedule') return deleteDbSchedule(target.dataset.id || '');
+  if (action === 'delete-runtime-cluster') return deleteApstraCluster(target.dataset.id || '');
 }
 
 // ── Refresh ────────────────────────────────────────────────────────────────────
@@ -838,6 +887,7 @@ async function loadPods() {
     const r = await fetch('/api/pods');
     const d = await r.json();
     const pods = d.pods || [];
+    workspace.setPods(pods);
 
     const online     = pods.filter(p => p.connected).length;
     const blueprints = pods.reduce((s,p) => s+(p.total_blueprints||0),0);
@@ -861,14 +911,20 @@ async function loadPods() {
     else                        { gDot.className='dot ok';       gStat.textContent=`All ${pods.length} PODs healthy`; }
 
     document.getElementById('gTime').textContent = 'Updated: ' + new Date().toLocaleTimeString();
+    const activeIds = new Set(pods.map(p => p.id));
+    document.querySelectorAll('#podGrid > .pcard').forEach(card => {
+      if (!activeIds.has(card.id.slice(5))) card.remove();
+    });
     pods.forEach(renderPodCard);
+    renderRuntimeClusters(pods);
   } catch(e) {
     document.getElementById('gStatus').textContent = 'Error: '+e.message;
   }
 }
 
 function renderPodCard(pod) {
-  const card = document.getElementById('card-'+pod.id); if (!card) return;
+  for(const [key,value] of actionObjects)if(key.startsWith('bp-')&&value.podId===pod.id)actionObjects.delete(key);
+  const card = ensurePodCard(pod);
   const status = pod.overall_status || 'unknown';
   card.className = 'pcard ' + status;
   document.getElementById('dot-'+pod.id).className = 'psd ' + status;
@@ -906,8 +962,94 @@ function renderPodCard(pod) {
   setText('pft-'+pod.id, `${pod.total_blueprints} blueprints · ${pod.total_devices} devices`);
 }
 
+function ensurePodCard(pod) {
+  let card = document.getElementById('card-'+pod.id);
+  if (card) return card;
+  card = document.createElement('div');
+  card.className = 'pcard unknown';
+  card.id = 'card-' + pod.id;
+  card.innerHTML = `<div class="pcard-hdr">
+      <span class="psd unknown" id="dot-${esc(pod.id)}"></span>
+      <div><div class="pname">${esc(pod.name)}</div><div class="phost"><i class="fas fa-server" style="font-size:.6rem"></i> ${esc(pod.host)}</div></div>
+    </div>
+    <div class="pcounters">
+      <div class="pcnt"><div class="cv blue" id="cbp-${esc(pod.id)}">—</div><div class="cl">Blueprints</div></div>
+      <div class="pcnt"><div class="cv blue" id="cdev-${esc(pod.id)}">—</div><div class="cl">Devices</div></div>
+      <div class="pcnt"><div class="cv" id="canom-${esc(pod.id)}">—</div><div class="cl">Anomalies</div></div>
+      <div class="pcnt"><div class="cv" id="ccrit-${esc(pod.id)}">—</div><div class="cl">Critical</div></div>
+    </div>
+    <div class="bplist" id="bpl-${esc(pod.id)}"></div>
+    <div class="pfooter" id="pft-${esc(pod.id)}">Connecting…</div>`;
+  document.getElementById('podGrid').append(card);
+  return card;
+}
+
+function openClusterModal() {
+  document.getElementById('clusterForm').reset();
+  const error = document.getElementById('clusterError');
+  error.textContent = ''; error.style.display = 'none';
+  renderRuntimeClusters(workspace.pods);
+  clusterModal.show();
+}
+
+function renderRuntimeClusters(pods) {
+  const list = document.getElementById('runtimeClusterList');
+  if (!list) return;
+  const runtime = (pods || []).filter(p => p.source === 'runtime');
+  if (!runtime.length) {
+    list.innerHTML = '<div style="font-size:.78rem;color:var(--muted);padding:8px 0">No clusters have been added from this UI.</div>';
+    return;
+  }
+  list.innerHTML = runtime.map(p => `<div style="display:flex;align-items:center;gap:10px;padding:9px 0;border-bottom:1px solid var(--surface2)">
+      <i class="fas fa-server" style="color:var(--blue2)"></i>
+      <div style="min-width:0;flex:1"><strong style="font-size:.8rem">${esc(p.name)}</strong><div style="font-size:.7rem;color:var(--muted);overflow-wrap:anywhere">${esc(p.host)}</div></div>
+      <button type="button" class="btn-xs" style="color:var(--red);white-space:nowrap" data-action="delete-runtime-cluster" data-id="${esc(p.id)}"><i class="fas fa-trash me-1"></i>Remove</button>
+    </div>`).join('');
+}
+
+async function addApstraCluster(event) {
+  event.preventDefault();
+  const submit = document.getElementById('clusterSubmit');
+  const error = document.getElementById('clusterError');
+  const password = document.getElementById('clusterPassword');
+  error.textContent = ''; error.style.display = 'none';
+  submit.disabled = true;
+  submit.innerHTML = '<span class="spin"></span> Connecting…';
+  try {
+    const data = await apiJson('/api/pods', {method:'POST', body:JSON.stringify({
+      name: val('clusterName'), host: val('clusterUrl'), username: val('clusterUsername'), password: password.value
+    })});
+    password.value = '';
+    clusterModal.hide();
+    toast(`Connected to ${data.pod.name}. Loading Blueprints…`);
+    await loadPods();
+  } catch (e) {
+    error.textContent = e.message;
+    error.style.display = 'block';
+    password.value = '';
+  } finally {
+    submit.disabled = false;
+    submit.innerHTML = '<i class="fas fa-plug me-1"></i>Connect and Add';
+  }
+}
+
+async function deleteApstraCluster(podId) {
+  const pod = workspace.pods.find(item => item.id === podId);
+  if (!pod || pod.source !== 'runtime') return toast('Only UI-added clusters can be removed', 'error');
+  if (!confirm(`Remove ${pod.name} from Apstra Lab Monitor?\n\nThis immediately deletes its saved credentials from this app. It does not change the Apstra cluster.`)) return;
+  try {
+    await apiJson(`/api/pods/${encodeURIComponent(podId)}`, {method:'DELETE'});
+    if (currentPodId === podId) workspace.navigate('overview');
+    await loadPods();
+    toast(`${pod.name} was removed from this app.`);
+  } catch (e) {
+    toast(e.message, 'error');
+  }
+}
+
 // ── Modal open ─────────────────────────────────────────────────────────────────
 function openModal(podId, bpId, podName, bpLabel, bpData) {
+  if (!workspace.routing) return workspace.navigate('sw', podId, bpId);
   currentPodId = podId; currentBpId = bpId;
   tabLoaded = { rz:false, vn:false, anom:false, cfg:false, sw:false, ct:false, bulk:true, 'add-port':true };
 
@@ -947,7 +1089,7 @@ function openModal(podId, bpId, podName, bpLabel, bpData) {
   // Reset filter buttons
   document.querySelectorAll('.anom-filter').forEach(b => b.classList.toggle('active', b.dataset.filter==='all'));
   closeDrawer(true);
-  switchTab('rz', true);
+  switchTab('sw', true);
   modal.show();
   refreshDiffStatus();
 }
@@ -960,8 +1102,9 @@ function resetModal() {
 
 // ── Tab switching ──────────────────────────────────────────────────────────────
 function switchTab(tab, skipLoad) {
+  if (!workspace.routing) return workspace.navigate(tab);
   currentTab = tab;
-  ['rz','vn','anom','cfg','sw','ct','bulk','add-port'].forEach(t => {
+  ['rz','vn','anom','cfg','sw','ct','bulk','add-port','settings','microseg','review','presets'].forEach(t => {
     document.getElementById('tab-'+t)?.classList.toggle('active', t===tab);
     document.getElementById('pane-'+t)?.classList.toggle('active', t===tab);
   });
@@ -970,7 +1113,22 @@ function switchTab(tab, skipLoad) {
 }
 
 async function loadTab(tab) {
+  if (tab === 'settings') return systemSettings.load();
+  if (tab === 'microseg') {
+    const pane = document.getElementById('pane-microseg');
+    if (typeof microsegmentation === 'undefined') {
+      pane.innerHTML = '<div class="ui-alert ui-error"><strong>MicroSegmentation could not load.</strong> The UI module is missing or an older app process is still running. Restart the app and refresh this page.</div>';
+      return;
+    }
+    return microsegmentation.load();
+  }
+  if (tab === 'review') return workspace.loadReview();
+  if (tab === 'presets') return workspace.loadPresets();
+  if (tab === 'bulk' || tab === 'add-port') return;
   if (tabLoaded[tab]) return;
+  const epoch = contextEpoch;
+  const loadingBody = document.getElementById('tbody-'+tab);
+  if (loadingBody) loadingBody.innerHTML = '<tr><td colspan="6" class="loading-msg"><span class="spin"></span>Loading…</td></tr>';
   const endpoints = {
     rz:   `/api/pods/${currentPodId}/blueprints/${currentBpId}/routing-zones`,
     vn:   `/api/pods/${currentPodId}/blueprints/${currentBpId}/virtual-networks`,
@@ -982,6 +1140,7 @@ async function loadTab(tab) {
   try {
     const r = await fetch(endpoints[tab]);
     const d = await r.json();
+    if (epoch !== contextEpoch) return;
     if (d.error) throw new Error(d.error);
     tabLoaded[tab] = true;
     if      (tab==='rz')   { currentRZData = d.routing_zones||[]; renderRZ(currentRZData); }
@@ -991,10 +1150,21 @@ async function loadTab(tab) {
     else if (tab==='sw')   { currentSWData = d.switches||[]; renderSW(currentSWData); }
     else if (tab==='ct')   { currentCTData = d.connectivity_templates||[]; renderCT(currentCTData); }
   } catch(e) {
+    if (epoch !== contextEpoch) return;
     const cols = {rz:6,vn:6,anom:5,cfg:5,sw:5,ct:6}[tab]||5;
     const tbody = 'tbody-'+(tab==='anom'?'anom':tab);
-    document.getElementById(tbody).innerHTML =
-      `<tr><td colspan="${cols}" class="loading-msg" style="color:var(--red)"><i class="fas fa-exclamation-circle me-1"></i>${esc(e.message)}</td></tr>`;
+    const tableTarget = document.getElementById(tbody);
+    if (tableTarget) {
+      tableTarget.innerHTML =
+        `<tr><td colspan="${cols}" class="loading-msg" style="color:var(--red)"><i class="fas fa-exclamation-circle me-1"></i>${esc(e.message)}</td></tr>`;
+      return;
+    }
+    const paneTarget = document.getElementById('pane-'+tab);
+    if (paneTarget) {
+      paneTarget.innerHTML = `<div class="ui-alert ui-error"><strong>${esc(workspace.names[tab]||tab)} could not load.</strong> ${esc(e.message)}</div>`;
+      return;
+    }
+    console.error(`No error target for tab ${tab}`, e);
   }
 }
 
@@ -1522,17 +1692,15 @@ function renderCfgPresets(presets) {
     if (summary) summary.textContent = '';
     return;
   }
-  const appliedCount = presets.filter(p => p.applied).length;
-  if (summary) summary.textContent = `${appliedCount}/${presets.length} applied`;
+  const syncedCount = presets.filter(p => p.synced).length;
+  if (summary) summary.textContent = `${syncedCount}/${presets.length} synced`;
 
   tb.innerHTML = presets.map(p => {
-    const status = p.applied
-      ? `<span class="bg"><i class="fas fa-check me-1"></i>applied</span>${p.condition ? `<br><code style="font-size:.68rem;color:var(--muted)">${esc(p.condition)}</code>` : ''}`
-      : '<span style="color:var(--muted)">not applied</span>';
+    const status = p.synced
+      ? '<span class="bg"><i class="fas fa-check me-1"></i>in catalog</span>'
+      : '<span style="color:var(--muted)">not synced</span>';
     const ps = p.requires_property_set
-      ? (p.property_set_imported
-          ? `<span class="bg"><i class="fas fa-check me-1"></i>imported</span><br><span style="font-size:.68rem;color:var(--muted)">${esc(p.property_set_label||'')}</span>`
-          : `<span class="bm">required</span><br><span style="font-size:.68rem;color:var(--muted)">${esc(p.property_set_label||'auto-created')}</span>`)
+      ? '<span class="bm">yes — import manually in Apstra</span>'
       : '<span style="color:var(--muted)">—</span>';
     const sections = p.sections?.length
       ? p.sections.map(s => `<span class="tag-chip">${esc(s)}</span>`).join(' ')
@@ -1558,64 +1726,54 @@ function toggleAllCfgPresets(checked) {
 function cfgPresetResultHtml(results) {
   return `<div style="display:grid;gap:.35rem">
     ${(results || []).map(r => {
-      const p = r.preview || {};
-      const ok = p.ok;
-      const color = ok ? 'var(--green)' : 'var(--red)';
-      const previewText = ok
-        ? `preview ok · ${Object.keys(p.application_scope || {}).length} device(s) · ${p.config_chars || 0} chars`
-        : `preview issue ${p.missing_variables?.length ? '· missing ' + p.missing_variables.join(', ') : ''}${p.error ? ' · ' + p.error : ''}`;
-      const ps = r.property_set ? ` · property set ${esc(r.property_set.action || 'ready')}` : '';
       return `<div style="font-size:.72rem;color:var(--muted)">
-        <i class="fas ${ok ? 'fa-check-circle' : 'fa-exclamation-circle'} me-1" style="color:${color}"></i>
-        <strong style="color:var(--text)">${esc(r.label)}</strong> ${esc(r.action || '')}${ps} · <span style="color:${color}">${esc(previewText)}</span>
+        <i class="fas fa-check-circle me-1" style="color:var(--green)"></i>
+        <strong style="color:var(--text)">${esc(r.label)}</strong> ${esc(r.action || '')} in catalog
       </div>`;
     }).join('')}
   </div>`;
 }
 
-async function applyConfigletPresets() {
+async function syncConfigletPresets() {
   const ids = selectedCfgPresetIds();
   if (!ids.length) return toast('Select at least one predefined configlet', 'error');
-  const condition = document.getElementById('cfgPresetCondition')?.value.trim() || 'role in ["leaf"]';
   const out = document.getElementById('cfgPresetResults');
   try {
     if (out) {
       out.style.display = 'block';
-      out.innerHTML = `<span class="loading-msg"><span class="spin"></span>Applying configlets…</span>`;
+      out.innerHTML = `<span class="loading-msg"><span class="spin"></span>Syncing to catalog…</span>`;
     }
-    const d = await apiJson(`/api/pods/${currentPodId}/blueprints/${currentBpId}/configlets/presets/apply`, {
+    const d = await apiJson(`/api/pods/${currentPodId}/configlet-presets/apply`, {
       method: 'POST',
-      body: JSON.stringify({preset_ids: ids, condition})
+      body: JSON.stringify({preset_ids: ids})
     });
     if (out) out.innerHTML = cfgPresetResultHtml(d.results);
-    toast(`Applied ${d.total || ids.length} configlet preset(s)`);
-    markUncommitted();
-    reloadTab('cfg');
+    toast(`Synced ${d.total || ids.length} configlet preset(s) to the Design catalog`);
+    workspace.loadPresets();
   } catch(e) {
     if (out) out.innerHTML = `<span style="color:var(--red);font-size:.72rem"><i class="fas fa-exclamation-circle me-1"></i>${esc(e.message)}</span>`;
     toast(e.message, 'error');
   }
 }
 
-async function removeConfigletPresets() {
+async function removeConfigletPresetsFromCatalog() {
   const ids = selectedCfgPresetIds();
   if (!ids.length) return toast('Select at least one predefined configlet', 'error');
-  if (!confirm(`Remove ${ids.length} predefined configlet(s) from this blueprint?`)) return;
+  if (!confirm(`Remove ${ids.length} predefined configlet(s) from the global Design catalog?`)) return;
   const out = document.getElementById('cfgPresetResults');
   try {
-    const d = await apiJson(`/api/pods/${currentPodId}/blueprints/${currentBpId}/configlets/presets/remove`, {
+    const d = await apiJson(`/api/pods/${currentPodId}/configlet-presets/remove`, {
       method: 'POST',
       body: JSON.stringify({preset_ids: ids})
     });
     if (out) {
       out.style.display = 'block';
       out.innerHTML = `<div style="font-size:.72rem;color:var(--muted)">${(d.results || []).map(r =>
-        `<div><i class="fas fa-trash me-1" style="color:var(--red)"></i><strong style="color:var(--text)">${esc(r.label)}</strong> ${r.removed ? 'removed' : 'was not applied'}${r.property_set_removed ? ' · property set unimported' : ''}</div>`
+        `<div><i class="fas fa-trash me-1" style="color:var(--red)"></i><strong style="color:var(--text)">${esc(r.label)}</strong> ${r.removed ? 'removed from catalog' : 'was not in catalog'}</div>`
       ).join('')}</div>`;
     }
-    toast(`Removed ${d.total || ids.length} configlet preset(s)`);
-    markUncommitted();
-    reloadTab('cfg');
+    toast(`Removed ${d.total || ids.length} configlet preset(s) from the catalog`);
+    workspace.loadPresets();
   } catch(e) {
     toast(e.message, 'error');
   }
@@ -1644,7 +1802,7 @@ function renderCfg(configlets) {
       : '<span style="color:var(--green);font-size:.75rem"><i class="fas fa-globe me-1"></i>All devices</span>';
 
     return `<tr class="clickable" data-action="show-cfg" data-key="${esc(storeActionObject('cfg', cfg))}">
-      <td><strong>${esc(cfg.label)}</strong></td>
+      <td><strong>${esc(cfg.label)}</strong><div class="ui-note">${esc(cfg.source||'Apstra / Custom')}</div></td>
       <td>${condHtml}</td>
       <td>${platHtml}</td>
       <td>${secHtml}</td>
@@ -1755,6 +1913,8 @@ function renderSW(switches) {
 }
 
 async function showSWDetail(sw) {
+  const epoch = contextEpoch;
+  document.getElementById('detailDrawer').dataset.nodeId = sw.id;
   document.getElementById('drawerTitle').textContent = sw.label;
   const roleClass = {spine:'role-spine',leaf:'role-leaf',access:'role-access'}[sw.role]||'';
   document.getElementById('drawerBadge').innerHTML = `<span class="role-badge ${roleClass}">${esc(sw.role||'—')}</span>`;
@@ -1781,13 +1941,18 @@ async function showSWDetail(sw) {
     <div class="detail-field" style="margin-top:.75rem"><div class="dk">Node ID</div><div class="dv" style="font-size:.72rem;color:var(--muted)">${esc(sw.id)}</div></div>`;
   openDrawer();
 
-  if (sw.role !== 'leaf') return;
-  await loadSWInterfaces(sw);
+  apiJson(workspace.base()+'/system-settings').then(d=>{
+    if(epoch!==contextEpoch||document.getElementById('drawerTitle').textContent!==sw.label)return;
+    const services=d.effective[sw.id]||{};
+    document.getElementById('drawerBody').insertAdjacentHTML('afterbegin',`<div class="switch-services"><strong>System Settings — last applied assignments</strong>${['ntp','snmp'].map(s=>`<div>${s.toUpperCase()}: ${services[s]?esc(services[s].name)+' · '+esc(services[s].source):'Not managed by this app'}</div>`).join('')}</div>`);
+  }).catch(()=>{});
+  if (sw.role === 'leaf') await loadSWInterfaces(sw);
 }
 
 async function loadSWInterfaces(sw) {
   try {
     const d = await apiJson(`/api/pods/${currentPodId}/blueprints/${currentBpId}/switches/${encodeURIComponent(sw.id)}/interfaces`);
+    if (document.getElementById('detailDrawer').dataset.nodeId !== sw.id) return;
     const interfaces = d.interfaces || [];
     const count = document.getElementById('swInterfaceCount');
     if (count) count.textContent = `${d.up_count||0} up · ${d.down_count||0} down`;
@@ -1889,21 +2054,28 @@ function isWriteMethod(method) {
 }
 
 async function apiJson(url, opts={}, retryAuth=true) {
+  const epoch = contextEpoch;
   const method = String(opts.method || 'GET').toUpperCase();
   const headers = {'Content-Type':'application/json', ...(opts.headers || {})};
   const token = getStoredAppToken();
   if (isWriteMethod(method) && token) headers['X-App-Token'] = token;
-  const r = await fetch(url, {
+  if (isWriteMethod(method)) workspace.pending++;
+  let r, d;
+  try {
+  r = await fetch(url, {
     ...opts,
     method,
     headers,
   });
-  const d = await r.json().catch(() => ({}));
+  d = await r.json().catch(() => ({}));
+  } finally { if (isWriteMethod(method)) workspace.pending--; }
+  if (epoch !== contextEpoch && url.includes('/api/pods/')) throw new Error('Context changed; previous response discarded');
   if (r.status === 401 && retryAuth) {
     if (!promptForAppToken()) throw new Error(d.error || 'APP_TOKEN is required');
     return apiJson(url, opts, false);
   }
   if (!r.ok || d.error) throw new Error(d.error || `HTTP ${r.status}`);
+  if (isWriteMethod(method) && !/preview|commit-check/.test(url)) workspace.dirty = false;
   return d;
 }
 
@@ -1922,10 +2094,12 @@ function toast(msg, kind='ok') {
 
 function setCommitBar(show) {
   document.getElementById('commitBar')?.classList.toggle('show', !!show);
+  document.getElementById('pendingBadge')?.classList.toggle('visible', !!show);
 }
 
 async function refreshDiffStatus() {
   if (!currentPodId || !currentBpId) return;
+  const epoch = contextEpoch;
   try {
     // Use the real logical diff digest, not the version counter: Apstra bumps
     // staging_version on any staged write even when the net diff is zero.
@@ -1936,6 +2110,7 @@ async function refreshDiffStatus() {
                 + (r.added||0)+(r.changed||0)+(r.removed||0);
     setCommitBar(total > 0);
   } catch(e) {
+    if (epoch !== contextEpoch) return;
     setCommitBar(false);
   }
 }
@@ -2587,17 +2762,7 @@ async function showDiff() {
 }
 
 async function commitBlueprint() {
-  try {
-    toast('Commit requested');
-    await apiJson(`/api/pods/${currentPodId}/blueprints/${currentBpId}/commit`, {
-      method:'PUT',
-      body:JSON.stringify({description:'Apstra Lab Monitor staged provisioning'})
-    });
-    await waitForDiffCompleted();
-    setCommitBar(false);
-    toast('Commit completed');
-    refreshAll();
-  } catch(e) { toast(e.message, 'error'); }
+  return workspace.commit();
 }
 
 async function revertBlueprint() {
@@ -2614,20 +2779,6 @@ async function revertBlueprint() {
   } catch(e) { toast(e.message, 'error'); }
 }
 
-async function waitForDiffCompleted() {
-  for (let i=0; i<20; i++) {
-    const d = await apiJson(`/api/pods/${currentPodId}/blueprints/${currentBpId}/diff-status`);
-    if ((d.status || '').toLowerCase() === 'completed') {
-      if ((d.deploy_status || '').toLowerCase() === 'failure') {
-        throw new Error(d.deploy_error || 'Apstra deploy failed');
-      }
-      return d;
-    }
-    await new Promise(resolve => setTimeout(resolve, 1500));
-  }
-  throw new Error('Commit still processing after 30s — check Apstra GUI for deploy status');
-}
-
 // ── Apstra DB Backup / Restore ───────────────────────────────────────────────
 function dbCreds() {
   return {
@@ -2639,8 +2790,7 @@ function dbCreds() {
 }
 
 function openDbBackupModal() {
-  dbBackupModal.show();
-  refreshDbBackups();
+  workspace.navigate('backup');
 }
 
 function fmtBytes(n) {
@@ -2759,5 +2909,8 @@ function esc(s) {
   return String(s).replace(/[&<>"']/g, c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 }
 </script>
+<script src="{{ url_for('static', filename='workspace.js') }}"></script>
+<script src="{{ url_for('static', filename='system-settings.js') }}"></script>
+<script src="{{ url_for('static', filename='microsegmentation.js') }}"></script>
 </body>
 </html>

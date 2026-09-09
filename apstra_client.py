@@ -28,6 +28,8 @@ class ApstraSession:
         self._token_mode = bool(self._token)
 
         host = self.host.rstrip("/")
+        if host.endswith("/api"):
+            host = host[:-4]
         self.base_url = f"{host}/api" if host.startswith("http") else f"https://{host}/api"
 
         self._lock = threading.Lock()
@@ -128,6 +130,24 @@ class ApstraSessionPool:
 
         with ThreadPoolExecutor(max_workers=self.max_workers) as ex:
             list(ex.map(_init, self.pods))
+
+    def add_authenticated_session(self, pod, session):
+        """Make a pre-authenticated runtime cluster immediately available."""
+        with self._lock:
+            if any(item["id"] == pod["id"] for item in self.pods):
+                raise ValueError("Cluster ID already exists")
+            self.pods.append(pod)
+            self.sessions[pod["id"]] = session
+
+    def remove_session(self, pod_id):
+        """Forget a UI-managed cluster without making any Apstra API request."""
+        with self._lock:
+            known = next((pod for pod in self.pods if pod["id"] == pod_id), None)
+            if not known:
+                return False
+            self.pods[:] = [pod for pod in self.pods if pod["id"] != pod_id]
+            self.sessions.pop(pod_id, None)
+            return True
 
 
 def safe_get(session, path, fallback=None):

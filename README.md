@@ -4,7 +4,14 @@ A lightweight Flask WebUI for monitoring multiple Juniper Apstra cloud lab PODs 
 
 ## Status
 
-Working prototype. Core dashboard, per-blueprint detail views (Routing Zones, Virtual Networks, Anomalies, Configlets, Switches), parallel multi-POD polling, and a light theme are all implemented. No automated tests yet. Intended to continue development in Claude Code from this point.
+The workspace UI now has a Mist-inspired teal sidebar, full-page blueprint screens,
+deep links, NTP/SNMP/DNS System Settings templates, and blueprint-scoped Static VXLAN
+GBP MicroSegmentation for QFX5120/Junos 24.4+.
+Preview and Apply stage changes; Review & Commit enforces validation and commit-check.
+See [UI_UPGRADE.md](UI_UPGRADE.md) for current navigation, API, encrypted storage,
+test commands and verified gotchas, and [MICROSEGMENTATION.md](MICROSEGMENTATION.md)
+for the GBP model, two-phase workflow, API, and safety constraints. The sections below describe the original
+dashboard/provisioning implementation; modal-only navigation descriptions are historical.
 
 ## What it does
 
@@ -48,6 +55,29 @@ PORT=8080 python3 app.py
 
 On startup the app eagerly logs into every POD in parallel (`init_sessions()`) and prints how many connected successfully before the Flask server starts serving.
 
+## Add an Apstra Cluster from the UI
+
+Use **Add Apstra Cluster** in the header, then enter the Apstra URL, username,
+and password. The app normalizes an optional `/api` suffix, logs in through
+`POST /api/user/login`, and performs a read-only Blueprint discovery before it
+saves anything. A failed login/discovery leaves the inventory unchanged; adding
+a cluster never stages or deploys configuration to Apstra.
+
+Runtime-added clusters are saved across restarts in `.pod_registry/` rather
+than in `pods.yaml`. Its SQLite documents are encrypted with a local Fernet key
+and both the database and key use owner-only filesystem permissions. Keep the
+directory (database **and** key) with any host-level backup; it is ignored by
+Git. The UI/API never returns the username, password, or session token.
+
+Open **Add Apstra Cluster** again to see every saved runtime cluster. **Remove**
+deletes the selected encrypted credential record and immediately removes it
+from the dashboard/session pool. It is deliberately limited to UI-added
+clusters; YAML bootstrap entries are read-only in the UI. Neither operation
+changes the target Apstra cluster.
+
+`pods.yaml` remains supported as an optional bootstrap inventory for existing
+lab clusters.
+
 ## Configuration — `pods.yaml`
 
 Each POD entry supports two auth modes (use one):
@@ -71,7 +101,9 @@ pods:
 - Token mode: if the token expires, the app surfaces `"Token expired or invalid — update token in pods.yaml"` and marks the POD offline rather than crashing.
 - Username/password mode: session re-logs in automatically on a 401.
 
-Currently `pods.yaml` only has 2 example PODs configured; the app and `MAX_WORKERS=8` in `app.py` support up to 8 — just add more entries with the same structure.
+The app and `MAX_WORKERS=8` in `app.py` support up to 8 concurrent POD
+summaries. You can add bootstrap entries in YAML or add clusters at runtime
+through the UI.
 
 **Security note:** `pods.yaml` currently stores plaintext passwords for lab/teaching credentials. This is acceptable for an isolated teaching environment but should not be committed to a shared/public repo as-is. Consider `.gitignore`-ing it and shipping a `pods.yaml.example` instead before pushing anywhere public.
 

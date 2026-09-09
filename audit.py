@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 from logging.handlers import RotatingFileHandler
 
 
-REDACT_KEYS = ("password", "token", "secret", "auth", "key")
+REDACT_KEYS = ("password", "token", "secret", "auth", "key", "community")
 
 
 def utc_now_iso():

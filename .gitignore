@@ -17,3 +17,7 @@ __pycache__/
 
 # Internal development handoff with lab-specific operational notes
 HANDOFF.md
+.app_token
+.system_settings/
+.pod_registry/
+test-results/

@@ -17,7 +17,11 @@ def register_security_hooks(app, app_token, audit_logger):
         if not is_mutating_request():
             return None
         if not app_token:
-            return jsonify({"error": "APP_TOKEN is required for write operations"}), 503
+            # No APP_TOKEN configured: this is a single-user lab tool where the
+            # real credential boundary is the Apstra login in pods.yaml, so the
+            # app-level token gate is opt-in, not required. Set APP_TOKEN to
+            # re-enable it (e.g. if the app is ever exposed beyond one user).
+            return None
         supplied = request.headers.get("X-App-Token", "")
         if not secrets.compare_digest(supplied, app_token):
             return jsonify({"error": "Valid X-App-Token is required"}), 401
